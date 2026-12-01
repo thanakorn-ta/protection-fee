@@ -503,6 +503,19 @@ input.upper::placeholder { text-transform: none; }
 .place-list li.place-empty { display: block; border: 0; background: none; color: var(--muted); font-size: 14px; padding: 6px 2px; }
 @media (max-width: 640px) { .place-list li { grid-template-columns: 24px minmax(0, 1fr); } .place-list select { grid-column: 2; justify-self: start; } .place-list .pl-acts { grid-column: 2; } }
 .add-banner { padding: 12px 14px; border-radius: 10px; background: var(--green-soft); color: var(--green-ink); font-size: 14px; line-height: 1.6; }
+/* AI รับงานจากข้อความ + ผลพิจารณาของ AI */
+.ai-intake { background: var(--blue-soft); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.ai-intake h3 { font-size: 15px; margin: 0; }
+.ai-intake textarea { width: 100%; min-height: 78px; font: inherit; font-size: 15px; padding: 10px 12px; border: 1px solid var(--field); border-radius: 10px; resize: vertical; background: var(--card); color: var(--ink); }
+.ai-intake textarea:focus { outline: none; border-color: var(--green); }
+.intake-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ai-note { border-radius: 10px; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); font-size: 14px; line-height: 1.6; color: var(--ink-2); }
+.ai-note ul, .ai-box ul { margin: 4px 0 0; padding-left: 20px; }
+.ai-box { border-radius: 12px; padding: 12px 14px; font-size: 14px; line-height: 1.6; background: var(--blue-soft); color: var(--ink-2); }
+.ai-box.approved { background: var(--green-soft); color: var(--green-ink); }
+.ai-box.escalated, .ai-box.error { background: var(--amber-soft); color: var(--amber-ink); }
+.ai-box b { display: block; }
+.bmain .ai-tag { display: block; margin-top: 2px; font-size: 12.5px; color: var(--amber-ink); }
 .place-tag { font-size: 12px; color: var(--muted); }
 .place-tag.new { color: var(--green); font-weight: 600; }
 .place-add input { flex: 1; min-width: 0; height: 44px; padding: 0 12px; border: 1.5px solid var(--field); border-radius: 10px; background: #fff; font-size: 15px; }
@@ -1250,6 +1263,13 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     </div>
     <div class="modal-body" id="bk-view"></div>
     <form class="modal-body bk-form" id="bk-form" novalidate hidden>
+      <section class="ai-intake" id="bk-intake" hidden>
+        <h3>🤖 ให้ AI กรอกจากข้อความสั่งงาน</h3>
+        <p class="fhint">วางข้อความที่เคยส่งในแชต เช่น “คืนพรุ่งนี้ 22.00 ติดตั้ง COM7 จุด 6.2 และ 3.1 นัดด่านอโศก 1” แล้วกด “ให้ AI กรอกให้” — ระบบเติมฟอร์มด้านล่างให้ ตรวจและแก้ได้ก่อนส่ง</p>
+        <textarea id="bk-intake-text" rows="3" maxlength="3000" placeholder="วางข้อความสั่งงานที่นี่" aria-label="ข้อความสั่งงาน"></textarea>
+        <div class="intake-row"><button type="button" class="btn sm primary" id="bk-intake-go">ให้ AI กรอกให้</button><span class="sub" id="bk-intake-status" role="status"></span></div>
+        <div class="ai-note" id="bk-intake-out" hidden></div>
+      </section>
       <section class="fsec">
         <div class="job-pick" data-job-pick>
           <label class="field"><span>ประเภทงาน <span class="req">*</span></span>
@@ -1359,13 +1379,14 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
       <label class="check"><input type="radio" name="provider" value="gemini"> <span>Google Gemini — <b>ฟรี</b> (แนะนำ)</span></label>
       <label class="check"><input type="radio" name="provider" value="claude"> <span>Claude (Anthropic) — มีค่าใช้จ่าย</span></label>
     </div>
+    <label class="check"><input type="checkbox" name="autoApprove"> <span>ให้ AI พิจารณาและอนุมัติการจองที่ผ่านกฎของระบบทุกข้อให้อัตโนมัติ <span class="opt">(วันละไม่เกิน <span id="ai-auto-cap">15</span> รายการ · ไม่ผ่าน = ส่งให้ผู้ดูแลระบบพร้อมเหตุผล)</span></span></label>
     <div class="key-state" data-key-state hidden></div>
     <p class="ai-key-status" id="ai-key-status"></p>
     <label class="field"><span>วางกุญแจใหม่ <span class="opt">(เว้นว่าง = ใช้กุญแจเดิม)</span></span>
       <span class="key-row"><input type="password" name="key" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="AIza…"><button type="button" class="btn" id="ai-key-paste">📋 วาง</button></span>
     </label>
     <p class="sub" id="ai-key-help"></p>
-    <p class="ai-privacy">ระบบส่งให้ AI เฉพาะข้อมูลที่ไม่ระบุตัวบุคคล (วันที่ EXAT/BEM สายทาง สถานที่ ประเภทงาน ยอดเงิน) — <b>ไม่ส่งชื่อ เบอร์โทร หรืออีเมล</b> · Gemini รุ่นฟรี Google อาจนำข้อมูลที่ส่งไปใช้ปรับปรุงบริการ · กุญแจเก็บไว้ที่เซิร์ฟเวอร์ หน้าเว็บเห็นแบบปิดบังเท่านั้น</p>
+    <p class="ai-privacy">ระบบส่งให้ AI เฉพาะข้อมูลที่ไม่ระบุตัวบุคคล (วันที่ EXAT/BEM สายทาง สถานที่ ประเภทงาน ยอดเงิน) — <b>ไม่ส่งชื่อ เบอร์โทร หรืออีเมล</b> (ข้อความสั่งงานที่ให้ AI กรอกฟอร์ม ระบบลบเบอร์ อีเมล และชื่อที่ขึ้นต้นด้วย คุณ / พี่ / น้อง ออกก่อนส่ง) · Gemini รุ่นฟรี Google อาจนำข้อมูลที่ส่งไปใช้ปรับปรุงบริการ · กุญแจเก็บไว้ที่เซิร์ฟเวอร์ หน้าเว็บเห็นแบบปิดบังเท่านั้น</p>
     <div class="error" data-error hidden></div>
     <p class="sub" id="ai-key-result" role="status"></p>
     <div class="actions">
@@ -3121,7 +3142,8 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     var sub = [b.time, b.expressway, lines(b.places).join(', '), 'โดย ' + b.requestedByName].filter(Boolean).join(' · ');
     return '<button type="button" class="bitem ' + esc(b.status) + '" data-bk="' + esc(b.id) + '">' +
       '<span class="bdate"><b>' + d.getDate() + '</b><span>' + TH_MONTHS[d.getMonth()] + ' ' + pad2((d.getFullYear() + 543) % 100) + '</span></span>' +
-      '<span class="bmain"><span class="t">' + esc(evLabel(b)) + '</span><span class="s">' + esc(sub) + '</span></span>' +
+      '<span class="bmain"><span class="t">' + esc(evLabel(b)) + '</span><span class="s">' + esc(sub) + '</span>' +
+        (b.status === 'pending' && b.ai && b.ai.result !== 'approved' ? '<span class="ai-tag">🤖 ' + esc((b.ai.reasons && b.ai.reasons[0]) || b.ai.summary || 'AI ส่งให้ผู้ดูแลระบบพิจารณา') + '</span>' : '') + '</span>' +
       '<span class="status ' + esc(b.status) + '">' + esc(BK_STATUS[b.status] || b.status) + '</span>' +
     '</button>';
   }
@@ -3257,6 +3279,15 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
         (b.removedPlaces ? ' · เอาออกจากตาราง ' + lines(b.removedPlaces).length + ' จุด: ' + lines(b.removedPlaces).join(', ') : ''));
     }
 
+    // ผลพิจารณาของ AI (aiDecideBooking_): รออนุมัติ = เหตุผลที่ส่งให้ผู้ดูแลระบบ · อนุมัติโดย AI = สรุปที่ AI ใช้ตัดสิน
+    var aiD = b.ai, aiBox = '';
+    if (aiD && (b.status === 'pending' || (b.status === 'approved' && b.reviewedBy === 'ai'))) {
+      var aiHead = aiD.result === 'approved' ? '🤖 AI อนุมัติอัตโนมัติ — ผ่านกฎของระบบทุกข้อ' : aiD.result === 'escalated' ? '🤖 AI ส่งให้ผู้ดูแลระบบพิจารณา' : '🤖 AI ไม่ได้พิจารณา (ระบบ AI ไม่ตอบ) — รอผู้ดูแลระบบ';
+      var aiRisk = { low: 'ต่ำ', medium: 'กลาง', high: 'สูง' }[aiD.risk];
+      aiBox = '<div class="ai-box ' + esc(aiD.result) + '"><b>' + esc(aiHead) + (aiRisk ? ' · ความเสี่ยง' + esc(aiRisk) : '') + '</b>' +
+        (aiD.summary ? esc(aiD.summary) : '') +
+        ((aiD.reasons || []).length ? '<ul>' + aiD.reasons.map(function (r) { return '<li>' + esc(r) + '</li>'; }).join('') + '</ul>' : '') + '</div>';
+    }
     var review = '';
     if (b.canReview) {
       review = '<div class="review-box"><h3>' + (b.status === 'pending' ? 'พิจารณาการจอง (ผู้ดูแลระบบ)' : 'เปลี่ยนผลการพิจารณา') + '</h3>' +
@@ -3273,7 +3304,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
           : x[0] === 'จุดที่ไป' && limited ? quotaNote
           : x[0] === 'วันที่' && editable ? '<button type="button" class="btn sm place-edit-btn" id="bk-move-top">✎ ย้ายวันที่</button>' : '';
         return '<dt>' + esc(x[0]) + '</dt><dd>' + esc(x[1]) + extra + '</dd>';
-      }).join('') + '</dl>' +
+      }).join('') + '</dl>' + aiBox +
       '<div><div class="msg-head"><span>ข้อความแจ้งการทาง</span><button type="button" class="btn sm" id="bk-copy">คัดลอก</button></div>' +
       '<div class="msg-box" id="bk-msg">' + esc(bookingMessage(b)) + '</div></div>' +
       '<div class="history">' + hist.map(function (h) { return '<span>' + esc(h) + '</span>'; }).join('') + '</div>' +
@@ -3763,6 +3794,8 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     try {
       S.aiKey = await api('getAiSettings', S.token);
       $('#form-ai-key [name="provider"][value="' + S.aiKey.provider + '"]').checked = true;
+      f.autoApprove.checked = S.aiKey.autoApprove !== false;
+      if (S.aiKey.autoCap) $('#ai-auto-cap').textContent = S.aiKey.autoCap;
       renderAiKey();
       f.key.focus();
     } catch (err) {
@@ -3785,7 +3818,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     var prov = aiKeyProvider(), cur = S.aiKey && S.aiKey.providers[prov];
     if (!f.key.value.trim() && !(cur && cur.configured)) { showError(f, 'กรุณาวางกุญแจ ' + (cur ? cur.label : '') + ' ในช่อง “วางกุญแจใหม่” ก่อนกดบันทึก'); f.key.focus(); return; }
     submitWith(f, async function () {
-      var s = await api('saveAiSettings', S.token, { provider: prov, key: f.key.value.trim() });
+      var s = await api('saveAiSettings', S.token, { provider: prov, key: f.key.value.trim(), autoApprove: f.autoApprove.checked });
       f.key.value = '';
       aiKeyChanged(s);
       if (s.providers[s.provider].health.state === 'unknown') { S.keyAutoTested = false; loadKeyHealth(); }
@@ -4281,6 +4314,11 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     });
     renderPlaceList(); // ปุ่มลบของจุดที่ล็อก
     $('#bk-add-banner').hidden = !S.bkAdd;
+    // จองใหม่: เริ่มจากให้ AI อ่านข้อความสั่งงาน (กรอกฟอร์มเองได้เหมือนเดิม)
+    $('#bk-intake').hidden = !!b;
+    $('#bk-intake-text').value = '';
+    $('#bk-intake-status').textContent = '';
+    $('#bk-intake-out').hidden = true;
     $('[type="submit"]', form).textContent = S.bkAdd && S.user.role !== 'admin' ? 'ส่งขออนุมัติอีกครั้ง' : 'บันทึกการจอง';
     $('#bk-modal-title').textContent = S.bkMove ? 'ย้ายวันที่' : b ? 'แก้ไขการจอง' : 'จองรถคุ้มครอง';
     $('#bk-modal-status').innerHTML = b ? '<span class="status ' + esc(b.status) + '">' + esc(BK_STATUS[b.status]) + '</span>' : '';
@@ -4289,8 +4327,48 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     showModal(true);
     $('#bk-modal').scrollTop = 0;
     updateDateNote();
-    setTimeout(function () { (S.bkMove ? form.date : S.bkAdd ? $('#bk-place-pick') : form.jobCategory).focus(); }, 30);
+    setTimeout(function () { (S.bkMove ? form.date : S.bkAdd ? $('#bk-place-pick') : b ? form.jobCategory : $('#bk-intake-text')).focus(); }, 30);
   }
+
+  // ---------- AI รับงานจากข้อความ → เติมฟอร์ม (aiIntakeBooking ใน Code.gs) ----------
+  function applyIntake(d) {
+    var form = $('#bk-form');
+    if (d.jobType || d.jobCategory) setJob(form, d.jobType, d.jobCategory);
+    if (d.date) form.date.value = d.date;
+    if (d.provider) { form.provider.value = d.provider; setSeg(form, 'provider'); }
+    if (d.mediaType) form.mediaType.value = d.mediaType;
+    if (d.time) { form.time.value = d.time; syncPick(form, 'time'); }
+    if (d.expressway) form.expressway.value = d.expressway;
+    if (d.meetingPoint) { form.meetingPoint.value = d.meetingPoint; syncPick(form, 'meetingPoint'); }
+    if (d.phone && !form.phone.value.trim()) form.phone.value = d.phone;
+    if (d.note && !form.note.value.trim()) form.note.value = d.note;
+    if (d.places && d.places.length) {
+      S.bkPlaces = d.places.map(function (p) { return { place: p.place, type: p.type || form.mediaType.value || 'Flyover 2.0', locked: false }; });
+      renderPlaceList();
+    }
+    updateDateNote();
+  }
+  $('#bk-intake-go').addEventListener('click', async function () {
+    var btn = this, text = $('#bk-intake-text').value.trim(), st = $('#bk-intake-status'), out = $('#bk-intake-out');
+    if (text.length < 6) { st.textContent = 'วางข้อความสั่งงานก่อน'; return $('#bk-intake-text').focus(); }
+    btn.disabled = true;
+    st.textContent = 'AI กำลังอ่านข้อความ…';
+    out.hidden = true;
+    try {
+      var d = await api('aiIntakeBooking', S.token, text);
+      applyIntake(d);
+      var n = (d.places || []).length;
+      st.textContent = 'เติมฟอร์มแล้ว · ' + n + ' จุด' + (d.ms ? ' · ' + (d.ms / 1000).toFixed(1) + ' วินาที' : '') + ' — ตรวจก่อนกดบันทึก';
+      var items = (d.warnings || []).concat(d.questions || []);
+      out.innerHTML = (d.summary ? '<b>AI เข้าใจว่า:</b> ' + esc(d.summary) : '') +
+        (items.length ? '<ul>' + items.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul>' : '');
+      out.hidden = !out.innerHTML;
+    } catch (err) {
+      st.textContent = errText(err);
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $('#bk-cancel-edit').addEventListener('click', askClose);
 
   // ---------- จุดที่ไป: รายการ + Media Type ของแต่ละจุด (การจองเดียวมีหลายชนิดป้ายได้) ----------
@@ -4505,10 +4583,19 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
       closeModal(); // บันทึกสำเร็จ = ตกลง ปิดหน้าจอง
       if (!editing || !S.cal.range || res.date < S.cal.range[0] || res.date > S.cal.range[1]) await loadSchedule(true);
       else renderSchedule();
-      toast((adding && res.status === 'pending' ? (moved ? 'ส่งขอย้ายวันที่แล้ว' : 'ส่งแก้ไขการจองแล้ว') + ' — รอผู้ดูแลระบบอนุมัติอีกครั้ง'
-        : editing ? (moved ? 'ย้ายวันที่แล้ว' : 'บันทึกการแก้ไขแล้ว') + moveResultText(res) : 'ส่งคำขอจองแล้ว — รอผู้ดูแลระบบอนุมัติ') + notifyText(res.notify, 'ผู้ดูแลระบบ'),
-        !!(res.move && (res.move.error || res.move.skipped.length)));
-      reviewBookingByAi(res.id);
+      var ai = res.ai || null;
+      if (ai && ai.auto) {
+        // AI พิจารณาแล้วอนุมัติเอง (ผ่านกฎของระบบทุกข้อ) — บันทึกลงตารางแล้ว
+        toast('🤖 AI ตรวจผ่านและอนุมัติให้แล้ว ✓' + (res.loggedRows ? ' · บันทึกลงตาราง ' + res.loggedRows : '') + moveResultText(res), !!res.logError);
+      } else if (ai && ai.decided) {
+        toast((adding ? (moved ? 'ส่งขอย้ายวันที่แล้ว' : 'ส่งแก้ไขการจองแล้ว') : editing ? 'บันทึกการแก้ไขแล้ว' : 'ส่งคำขอจองแล้ว') +
+          ' — 🤖 AI ส่งให้ผู้ดูแลระบบพิจารณา' + (ai.reasons && ai.reasons.length ? ': ' + ai.reasons[0] : '') + notifyText(res.notify, 'ผู้ดูแลระบบ'));
+      } else {
+        toast((adding && res.status === 'pending' ? (moved ? 'ส่งขอย้ายวันที่แล้ว' : 'ส่งแก้ไขการจองแล้ว') + ' — รอผู้ดูแลระบบอนุมัติอีกครั้ง'
+          : editing ? (moved ? 'ย้ายวันที่แล้ว' : 'บันทึกการแก้ไขแล้ว') + moveResultText(res) : 'ส่งคำขอจองแล้ว — รอผู้ดูแลระบบอนุมัติ') + notifyText(res.notify, 'ผู้ดูแลระบบ'),
+          !!(res.move && (res.move.error || res.move.skipped.length)));
+        reviewBookingByAi(res.id);
+      }
     });
   });
 

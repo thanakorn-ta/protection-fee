@@ -73,7 +73,7 @@ const API_FUNCTIONS = {
   listHolidays, saveHoliday, deleteHoliday,
   addLocation, listUsers, updateUser, reviewUser, deleteUser, unlockBookingEdits, resetPassword, getNotifySettings, saveNotifySettings,
   getPushConfig, savePushSub, removePushSub, pushInbox,
-  aiCheckNow, getAiSettings, saveAiSettings, deleteAiKey, testAiKey, aiReviewBooking,
+  aiCheckNow, getAiSettings, saveAiSettings, deleteAiKey, testAiKey, aiReviewBooking, aiIntakeBooking,
 };
 
 function doPost(e) {
@@ -830,6 +830,7 @@ const BOOKING_HEADERS = [
   'changedBy', 'changedByName', 'changedAt', // ผู้แก้ไข / แทรกจุดที่ไปล่าสุดหลังอนุมัติ (ผู้ใช้คนใดก็ได้)
   'loggedDate', // วันที่ของแถวในตาราง EXAT / BEM ระหว่างรออนุมัติการย้ายวันที่ (ว่าง = ตรงกับ date)
   'editQuota', // JSON { day, n, asked, askedBy } — ผู้ใช้แก้ไข / ย้ายวันที่ของการจองที่อนุมัติแล้วได้วันละ EDIT_LIMIT_PER_DAY ครั้ง
+  'aiDecision', // JSON { at, result: approved|escalated|error, risk, reasons[], summary, model } — ผลพิจารณาล่าสุดของ AI (aiDecideBooking_)
 ];
 
 // ประเภทงาน: เลือกหมวด + พิมพ์รายละเอียดเพิ่ม → บันทึกเป็นข้อความเดียว เช่น "งานติดตั้งสินค้า COM7"
@@ -1053,6 +1054,7 @@ function bookingOut_(b, user) {
   out.cancelFiles = cancelFilesOut_(b.cancelFiles);
   out.canReview = user.role === 'admin' && b.status !== 'cancelled';
   out.canLog = user.role === 'admin' && b.status === 'approved' && (!b.loggedRows || unloggedPlaces_(b).length > 0);
+  out.ai = aiDecisionOf_(b);
   return out;
 }
 
@@ -1235,24 +1237,51 @@ function saveBooking(token, form) {
   }
   // ผู้ดูแลระบบย้ายวันที่ / แก้จุดที่ไปของการจองที่อนุมัติและบันทึกแล้ว → ปรับตารางทันที (ไม่ต้องอนุมัติซ้ำ)
   // (รวมสายทาง ประเภทงาน ผู้เข้างาน Media Type ที่แก้ — แถวในตารางเปลี่ยนตาม)
-  const out = user.role === 'admin' && saved.status === 'approved' && saved.loggedRows
-    ? syncApprovedPlaces_(saved, user) : bookingOut_(saved, user);
-  if (notice) {
-    out.notify = notifyAdmins_(notice, saved, user.username);
-    out.push = pushAdmins_(notice, saved, user.username);
+  // การจองที่รออนุมัติ → AI พิจารณาทันที: ผ่านกฎของโค้ดทุกข้อ + AI ประเมินว่าความเสี่ยงต่ำ = อนุมัติเอง (บันทึกลงตารางให้)
+  // ไม่ผ่าน / AI ไม่พร้อม = รอผู้ดูแลระบบเหมือนเดิม พร้อมเหตุผลจาก AI ในอีเมลแจ้งเตือน
+  let ai = null;
+  if (notice && saved.status === 'pending') {
+    try {
+      ai = aiDecideBooking_(saved.id);
+    } catch (err) {
+      ai = { skipped: false, decided: false, auto: false, guard: [], reasons: [], error: String((err && err.message) || err).slice(0, 300) };
+    }
   }
+  if (ai && ai.auto && ai.result) {
+    const cur = readBookings_(bookingsSheet_()).find(x => x.id === saved.id) || saved;
+    // ผลจาก reviewBookingAs_ คิดสิทธิ์ในมุมของ AI (ผู้ดูแลระบบ) — คิดใหม่ในมุมของผู้จอง แต่คงผลการบันทึกลงตารางไว้
+    const done = Object.assign({}, ai.result, bookingOut_(cur, user));
+    done.notifyBooker = ai.result.notify;
+    done.notify = notifyAdmins_('aiApproved', cur, AI_REVIEWER.username);
+    done.push = pushAdmins_('aiApproved', cur, user.username);
+    done.ai = aiOut_(ai);
+    return done;
+  }
+  const fresh = ai && !ai.skipped ? readBookings_(bookingsSheet_()).find(x => x.id === saved.id) || saved : saved;
+  const out = user.role === 'admin' && saved.status === 'approved' && saved.loggedRows
+    ? syncApprovedPlaces_(saved, user) : bookingOut_(fresh, user);
+  if (notice) {
+    out.notify = notifyAdmins_(notice, fresh, user.username);
+    out.push = pushAdmins_(notice, fresh, user.username);
+  }
+  out.ai = ai ? aiOut_(ai) : null;
   return out;
 }
 
 /** ผู้ดูแลระบบอนุมัติ / ไม่อนุมัติ */
 function reviewBooking(token, id, decision, note) {
-  const user = requireUser_(token, true);
+  return reviewBookingAs_(requireUser_(token, true), id, decision, note);
+}
+
+/** อนุมัติ / ไม่อนุมัติในนามของ user (ผู้ดูแลระบบ หรือ AI_REVIEWER ที่อนุมัติอัตโนมัติ — onlyPending: ข้ามถ้ามีคนพิจารณาไปก่อนแล้ว) */
+function reviewBookingAs_(user, id, decision, note, onlyPending) {
   if (decision !== 'approved' && decision !== 'rejected') throw new Error('ผลการพิจารณาไม่ถูกต้อง');
   const reviewed = withLock_(() => {
     const sh = bookingsSheet_();
     const b = readBookings_(sh).find(x => x.id === String(id || ''));
     if (!b) throw new Error('ไม่พบการจองนี้');
     if (b.status === 'cancelled') throw new Error('การจองนี้ถูกยกเลิกแล้ว');
+    if (onlyPending && b.status !== 'pending') return null;
     const now = nowText_();
     let kind = decision;
     let from = null;
@@ -1275,6 +1304,7 @@ function reviewBooking(token, id, decision, note) {
     b.moveNote = moveNote;
     return b;
   });
+  if (!reviewed) return null;
   // อนุมัติแล้ว → ปรับตาราง EXAT / BEM ให้ตรง (ครั้งแรกบันทึกทุกจุด · แก้ไขภายหลัง = ย้ายวันที่ + นำจุดที่เอาออกออก + บันทึกจุดใหม่)
   const added = reviewed.addedPlaces;
   const removed = reviewed.removedPlaces;
@@ -2042,6 +2072,7 @@ const NOTIFY_TEXT = {
   cancelled: { tag: 'ยกเลิก', intro: 'การจองรถคุ้มครองถูกยกเลิก', button: 'ดูเหตุผล รูป และวิดีโอในระบบ' },
   approved: { tag: 'อนุมัติแล้ว', intro: 'การจองรถคุ้มครองของคุณได้รับการอนุมัติแล้ว', button: 'ดูการจองในระบบ' },
   rejected: { tag: 'ไม่อนุมัติ', intro: 'การจองรถคุ้มครองของคุณไม่ได้รับการอนุมัติ — แก้ไขแล้วส่งขออนุมัติใหม่ได้ในระบบ', button: 'ดูและแก้ไขการจองในระบบ' },
+  aiApproved: { tag: 'AI อนุมัติแล้ว', intro: 'AI ตรวจการจองนี้ผ่านกฎของระบบทุกข้อ และประเมินว่าความเสี่ยงต่ำ จึงอนุมัติและบันทึกลงตาราง EXAT / BEM ให้แล้ว — ถ้าไม่ถูกต้อง เปิดการจองเพื่อแก้ไขหรือยกเลิกได้', button: 'เปิดการจอง' },
 };
 
 /** ชื่อ-นามสกุลที่ลงทะเบียนสมัครสมาชิกไว้ (ชีท Users) แทนชื่อที่เก็บไว้ตอนจอง — ไม่มีในชีท ใช้ชื่อเดิม */
@@ -2120,6 +2151,13 @@ function bookingMail_(kind, b) {
     ['แก้ไขโดย', isChange && b.changedBy && b.changedBy !== b.requestedBy ? (b.changedByName || b.changedBy) : ''],
     ['หมายเหตุ', b.note],
   ];
+  // ผลพิจารณาของ AI: แจ้งผู้ดูแลระบบว่าทำไมต้องตรวจเอง (หรือทำไม AI อนุมัติ)
+  const aiDec = aiDecisionOf_(b);
+  if (aiDec && (kind === 'aiApproved' || ((kind === 'pending' || kind === 'resubmit' || isChange) && aiDec.result === 'escalated'))) {
+    rows.push(['ผลพิจารณาของ AI', (aiDec.result === 'approved' ? 'อนุมัติอัตโนมัติ' : 'ส่งให้ผู้ดูแลระบบพิจารณา') +
+      (aiDec.risk ? ' · ความเสี่ยง ' + ({ low: 'ต่ำ', medium: 'กลาง', high: 'สูง' }[aiDec.risk] || aiDec.risk) : '') +
+      (aiDec.reasons.length ? '\n' + aiDec.reasons.map(r => '• ' + r).join('\n') : aiDec.summary ? '\n' + aiDec.summary : '')]);
+  }
   if (kind === 'approved' || kind === 'rejected' || kind === 'changeRejected') {
     rows.push(['ผู้พิจารณา', b.reviewedByName], ['หมายเหตุผู้พิจารณา', b.reviewNote]);
     if (kind === 'approved' && b.loggedRows) rows.push(['บันทึกลงตาราง', b.loggedRows]);
@@ -2475,6 +2513,7 @@ const PUSH_TEXT = {
   approved: b => ({ title: 'อนุมัติการจองแล้ว ✓', body: b.reviewNote ? 'หมายเหตุ: ' + b.reviewNote : '' }),
   rejected: b => ({ title: 'ไม่อนุมัติการจอง', body: b.reviewNote ? 'เหตุผล: ' + b.reviewNote : 'แก้ไขแล้วส่งขออนุมัติใหม่ได้ในระบบ' }),
   changeRejected: b => ({ title: 'ไม่อนุมัติการแก้ไขการจอง', body: (b.reviewNote ? 'เหตุผล: ' + b.reviewNote + ' · ' : '') + 'การจองกลับเป็นรายการเดิมที่อนุมัติแล้ว' }),
+  aiApproved: b => ({ title: 'AI อนุมัติการจองอัตโนมัติ ✓', body: 'โดย ' + (b.requestedByName || b.requestedBy) + ' · บันทึกลงตาราง ' + b.provider + ' แล้ว' }),
 };
 
 /** ส่งแจ้งเตือนถึงผู้ใช้ตามรายชื่อ — ไม่โยนข้อผิดพลาดออกไป คืน { sent, failed, removed } */
@@ -4015,7 +4054,7 @@ function getAiSettings(token) {
     const k = String(p.getProperty(P.keyProp) || '').trim();
     providers[id] = { label: P.label, configured: !!k, masked: maskKey_(k), model: String(p.getProperty(P.modelProp) || '').trim() || P.model, hint: P.keyHint, health: aiHealth_(id, k) };
   });
-  return { provider: aiProvider_(), enabled: aiConfig_().enabled, providers };
+  return { provider: aiProvider_(), enabled: aiConfig_().enabled, autoApprove: aiAutoEnabled_(), autoCap: AI_AUTO_DAILY_CAP, providers };
 }
 
 /** บันทึกผู้ให้บริการ / กุญแจใหม่ (เว้นว่าง = ใช้กุญแจเดิม) — AuditLog ไม่เก็บค่ากุญแจ */
@@ -4033,7 +4072,8 @@ function saveAiSettings(token, form) {
   }
   p.setProperty('AI_PROVIDER', prov);
   if (form.enabled !== undefined) p.setProperty('AI_CHECK_ENABLED', form.enabled === false || form.enabled === 'false' ? 'false' : 'true');
-  audit_(user.username, 'ai_settings', '', '', { provider: prov, keyChanged: !!key, enabled: aiConfig_().enabled });
+  if (form.autoApprove !== undefined) p.setProperty(AI_AUTO_PROP, form.autoApprove === false || form.autoApprove === 'false' ? 'false' : 'true');
+  audit_(user.username, 'ai_settings', '', '', { provider: prov, keyChanged: !!key, enabled: aiConfig_().enabled, autoApprove: aiAutoEnabled_() });
   return getAiSettings(token);
 }
 
@@ -4138,6 +4178,325 @@ function aiReviewBooking(token, id) {
       ms: Date.now() - t0, error: out.error || '' });
   } catch (err) {
     console.error('ai audit failed', err);
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* AI เป็นแกนของการจอง                                                  */
+/*  (1) aiIntakeBooking — ผู้ใช้วางข้อความสั่งงาน (แบบที่เคยส่งในแชต) → AI แปลงเป็นร่างการจอง      */
+/*      โค้ดจับคู่จุดกับฐานข้อมูลป้าย / ตรวจเจ้าของจุด / วันที่ แล้วให้ผู้ใช้ตรวจก่อนส่ง            */
+/*  (2) aiDecideBooking_ — ทุกการจองที่รออนุมัติ AI เป็นผู้พิจารณาก่อน:                           */
+/*      ผ่านกฎของโค้ดทุกข้อ (aiGuard_) + AI ประเมินว่าความเสี่ยงต่ำ = อนุมัติเอง และบันทึกลงตาราง     */
+/*      ไม่ผ่าน = ส่งให้ผู้ดูแลระบบพร้อมเหตุผล · ยอดเงินยังคำนวณด้วยโค้ดเสมอ                        */
+/*  ไม่มี AI (ปิด / ไม่มีกุญแจ / ล่ม) = กรอกฟอร์มเอง และทุกการจองรอผู้ดูแลระบบอนุมัติแบบเดิม        */
+/* ------------------------------------------------------------------ */
+
+const AI_AUTO_PROP = 'AI_AUTO_APPROVE'; // 'false' = ปิดการอนุมัติอัตโนมัติ (ค่าเริ่มต้นเปิด เมื่อมีกุญแจ AI)
+const AI_AUTO_COUNT_PROP = 'AI_AUTO_COUNT'; // { day, n } — นับการอนุมัติอัตโนมัติของวันนี้
+const AI_AUTO_DAILY_CAP = 15; // อนุมัติอัตโนมัติได้วันละไม่เกิน (กันระบบอนุมัติเกินปกติ)
+const AI_AUTO_MAX_PLACES = 10;
+const AI_AUTO_MAX_DAYS_AHEAD = 60;
+const AI_REVIEWER = { username: 'ai', fullName: 'AI (อนุมัติอัตโนมัติ)', role: 'admin', status: 'active' };
+
+function aiAutoEnabled_() {
+  return String(PropertiesService.getScriptProperties().getProperty(AI_AUTO_PROP) || 'true').trim().toLowerCase() !== 'false';
+}
+
+/** ผลพิจารณาของ AI ที่เก็บในการจอง — อ่านไม่ได้ / ไม่มี = null */
+function aiDecisionOf_(b) {
+  if (!b || !b.aiDecision) return null;
+  try {
+    const d = JSON.parse(b.aiDecision);
+    return { at: String(d.at || ''), result: String(d.result || ''), risk: String(d.risk || ''), summary: String(d.summary || ''),
+      reasons: Array.isArray(d.reasons) ? d.reasons.map(String) : [], model: String(d.model || '') };
+  } catch (err) {
+    return null;
+  }
+}
+
+/** ส่วนที่หน้าเว็บใช้แสดงผล */
+function aiOut_(ai) {
+  return { skipped: !!ai.skipped, decided: !!ai.decided, auto: !!ai.auto, risk: ai.risk || '', summary: ai.summary || '',
+    reasons: (ai.guard || []).concat(ai.reasons || []).slice(0, 6), error: ai.error || '' };
+}
+
+/** ฐานข้อมูลป้ายแบบย่อสำหรับ AI (id = L1, L2 …) */
+function aiCatalog_(locs) {
+  return locs.filter(l => l.area).map((l, i) => ({ id: 'L' + (i + 1), loc: l,
+    row: { id: 'L' + (i + 1), code: l.code || '', area: l.area, expressway: l.expressway || '', owner: locOwner_(l), mediaType: locMediaType_(l), meetingPoint: l.meetingPoint || '' } }));
+}
+
+function locByPlace_(locs, p) {
+  const np = norm_(p);
+  return locs.find(l => norm_(l.area) === np || (l.code && norm_(l.code) === np)) || null;
+}
+
+/* ---------- (1) รับงานจากข้อความ ---------- */
+
+const INTAKE_AI_SCHEMA = {
+  type: 'object', additionalProperties: false,
+  required: ['date', 'time', 'provider', 'expressway', 'meetingPoint', 'jobCategory', 'jobDetail', 'places', 'note', 'questions_th', 'summary_th'],
+  properties: {
+    date: { type: 'string' },
+    time: { type: 'string' },
+    provider: { type: 'string', enum: ['EXAT', 'BEM', ''] },
+    expressway: { type: 'string', enum: EXPRESSWAYS.concat(['']) },
+    meetingPoint: { type: 'string' },
+    jobCategory: { type: 'string', enum: JOB_CATEGORIES.concat([JOB_OTHER, '']) },
+    jobDetail: { type: 'string' },
+    places: {
+      type: 'array',
+      items: { type: 'object', additionalProperties: false, required: ['id', 'text'], properties: { id: { type: 'string' }, text: { type: 'string' } } },
+    },
+    note: { type: 'string' },
+    questions_th: { type: 'array', items: { type: 'string' } },
+    summary_th: { type: 'string' },
+  },
+};
+
+const INTAKE_AI_SYSTEM = [
+  'You turn a Thai work-order message (the kind staff used to send in a chat) into a booking for a protection vehicle (รถคุ้มครอง) of Plan B Media,',
+  'which escorts crews working on advertising signs on Bangkok expressways at night. Fill the booking fields from the message only — never invent facts.',
+  'date: ISO YYYY-MM-DD. Resolve relative words (คืนนี้ = today, พรุ่งนี้ = tomorrow, วันศุกร์นี้ …) from the given today date. Work that starts after midnight',
+  '("ตี 1 คืนวันศุกร์") belongs to the evening date the crew calls that night. Use "" when no date is given.',
+  'time: format "HH.MM น." (e.g. "22.00 น.", "00.30 น."); "" when not given.',
+  'places: one item per sign the crew goes to, in the order written. id = the catalog id whose code or area matches (codes look like "6.2", "3.1");',
+  'text = the words used in the message. When a sign is not in the catalog use id "" — do not guess an id.',
+  'provider: EXAT or BEM only when the message says so, otherwise "". expressway / meetingPoint: only when stated (meetingPoint may also come from the catalog later).',
+  'jobCategory: pick from the enum by meaning (ติดตั้ง/เปลี่ยนป้าย/สินค้า = งานติดตั้งสินค้า, ตรวจโครงสร้าง = งานตรวจสอบโครงสร้างประจำปี, ไฟ/ไฟฟ้า = งานตรวจสอบระบบไฟฟ้า).',
+  'jobDetail: the customer / product / campaign words only (e.g. "COM7 (Studio7)"), "" if none. note: other useful instructions (e.g. ต้องการรถ 2 คัน).',
+  'Names, phone numbers and e-mails were removed as [ชื่อ] [เบอร์] [อีเมล]; never put them anywhere.',
+  'questions_th: short Thai questions for anything required that is missing or unclear (date, places, job). summary_th: one short Thai sentence of what you understood.',
+].join('\n');
+
+/** ผู้ใช้วางข้อความสั่งงาน → ร่างการจองที่โค้ดตรวจแล้ว (ยังไม่บันทึก) */
+function aiIntakeBooking(token, text) {
+  const user = requireUser_(token);
+  const raw = String(text || '').trim();
+  if (raw.length < 6) throw new Error('กรุณาวางข้อความสั่งงานก่อน เช่น “คืนพรุ่งนี้ 22.00 ติดตั้ง COM7 จุด 6.2 และ 3.1”');
+  if (raw.length > 3000) throw new Error('ข้อความยาวเกินไป (สูงสุด 3,000 ตัวอักษร)');
+  const cfg = aiConfig_();
+  if (!cfg.enabled || !cfg.key) throw new Error('AI ยังไม่พร้อมใช้งาน — กรอกฟอร์มด้านล่างเองได้ตามปกติ');
+  const t0 = Date.now();
+  const phone = (raw.match(/(?:\+?66|0)\d[\d\-\s]{7,11}\d/) || [''])[0].replace(/\s+/g, '');
+  const masked = raw.replace(/[^\s@]+@[^\s@]+\.[^\s@]+/g, '[อีเมล]').replace(/\+?\d[\d\-\s]{7,}\d/g, '[เบอร์]').replace(/(คุณ|พี่|น้อง|นาย|นาง|นางสาว)\s*[ก-๙A-Za-z]+/g, '[ชื่อ]');
+  const locs = sharedAppData_().locations;
+  const catalog = aiCatalog_(locs);
+  const today = todayIso_();
+  const weekday = Utilities.formatDate(new Date(), CONFIG.TIMEZONE, 'EEEE');
+  const prompt = 'Today: ' + today + ' (' + weekday + ', Asia/Bangkok)\n\nSign catalog (JSON):\n' + JSON.stringify(catalog.map(c => c.row)) +
+    '\n\nWork-order message:\n' + masked;
+  let res = null;
+  let error = '';
+  try {
+    res = aiCall_(cfg, INTAKE_AI_SYSTEM, prompt, INTAKE_AI_SCHEMA, 2048);
+  } catch (err) {
+    error = String((err && err.message) || err).slice(0, 300);
+  }
+  const draft = res ? intakeDraft_(res.parsed, catalog, phone, today) : null;
+  try {
+    audit_(user.username, 'ai_intake', BOOKING_SHEET, '', { provider: cfg.provider, model: (res && res.model) || cfg.model, ok: !!draft, chars: raw.length,
+      places: draft ? draft.places.length : 0, matched: draft ? draft.places.filter(p => p.inDatabase).length : 0, warnings: draft ? draft.warnings.length : 0,
+      input_tokens: (res && res.usage && res.usage.input) || 0, output_tokens: (res && res.usage && res.usage.output) || 0, ms: Date.now() - t0, error });
+  } catch (err) {
+    console.error('ai intake audit failed', err);
+  }
+  if (!draft) throw new Error('AI อ่านข้อความไม่สำเร็จ (' + error + ') — กรอกฟอร์มเองได้ตามปกติ');
+  draft.model = res.model;
+  draft.ms = Date.now() - t0;
+  return draft;
+}
+
+/** ตรวจผลจาก AI ด้วยโค้ด: จุดต้องมีในฐานข้อมูลป้ายจริง เจ้าของจุดตรงกับ EXAT/BEM วันที่ถูกต้อง — ที่ผิดแจ้งเป็นคำเตือน */
+function intakeDraft_(p, catalog, phone, today) {
+  p = p || {};
+  const byId = {};
+  catalog.forEach(c => { byId[c.id] = c.loc; });
+  const warnings = [];
+  const seen = {};
+  let places = (Array.isArray(p.places) ? p.places : []).map(x => {
+    const loc = byId[String((x && x.id) || '').trim()] || null;
+    const typed = String((x && x.text) || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    return loc ? { place: loc.area, type: locMediaType_(loc), inDatabase: true, loc } : typed ? { place: typed, type: '', inDatabase: false, loc: null } : null;
+  }).filter(x => x && !seen[norm_(x.place)] && (seen[norm_(x.place)] = true));
+  // EXAT / BEM: ตามข้อความ ถ้าไม่ระบุ ดูจากเจ้าของจุด (จุดสายทางศรีรัชใช้ได้ทั้งสองเจ้า)
+  let provider = p.provider === 'EXAT' || p.provider === 'BEM' ? p.provider : '';
+  if (!provider) {
+    const owners = places.filter(x => x.loc && norm_(x.loc.expressway) !== norm_(SHARED_EXPRESSWAY)).map(x => locOwner_(x.loc));
+    provider = owners.length && owners.every(o => o === 'BEM') ? 'BEM' : 'EXAT';
+  }
+  places = places.filter(x => {
+    if (!x.loc || placeAllowed_(x.loc, provider)) return true;
+    warnings.push('“' + x.place + '” เป็นจุดของ ' + locOwner_(x.loc) + ' — แจ้งใช้รถ ' + provider + ' ไม่ได้ จึงไม่ได้ใส่ให้');
+    return false;
+  });
+  places.filter(x => !x.inDatabase).forEach(x => warnings.push('“' + x.place + '” ไม่พบในฐานข้อมูลป้าย — ตรวจชื่อจุดก่อนส่ง'));
+  let date = /^\d{4}-\d{2}-\d{2}$/.test(String(p.date || '')) ? String(p.date) : '';
+  if (date) {
+    try { parseDate_(date); } catch (err) { date = ''; }
+  }
+  if (date && date < today) warnings.push('วันที่ ' + date + ' ผ่านมาแล้ว — ตรวจวันที่อีกครั้ง');
+  const first = places.find(x => x.loc);
+  let expressway = validExpressway_(p.expressway) || (first ? validExpressway_(first.loc.expressway) : '');
+  if (provider === 'BEM') expressway = BEM_EXPRESSWAY;
+  const meetingPoint = String(p.meetingPoint || '').trim().slice(0, 120) || (first ? String(first.loc.meetingPoint || '').trim() : '');
+  const cat = JOB_CATEGORIES.indexOf(p.jobCategory) >= 0 || p.jobCategory === JOB_OTHER ? p.jobCategory : '';
+  const detail = String(p.jobDetail || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const time = /^\d{1,2}[.:]\d{2}/.test(String(p.time || '').trim()) ? String(p.time).trim().replace(':', '.').replace(/\s*น\.?$/, '') + ' น.' : '';
+  const questions = (Array.isArray(p.questions_th) ? p.questions_th : []).map(q => String(q || '').trim().slice(0, 160)).filter(Boolean).slice(0, 4);
+  if (!date) questions.unshift('วันที่ใช้รถคุ้มครองคือวันไหน?');
+  if (!places.length) questions.unshift('ไปจุดไหนบ้าง (เลขป้าย เช่น 6.2)?');
+  return {
+    date, time, provider, expressway, meetingPoint,
+    jobCategory: cat, jobDetail: detail, jobType: cat ? composeJobType_(cat, detail) : detail,
+    mediaType: (first && locMediaType_(first.loc)) || 'Flyover 2.0',
+    places: places.map(x => ({ place: x.place, type: x.type, inDatabase: x.inDatabase })),
+    phone, note: String(p.note || '').trim().slice(0, 300),
+    warnings: warnings.slice(0, 6), questions: uniq_(questions).slice(0, 4), summary: String(p.summary_th || '').trim().slice(0, 300),
+  };
+}
+
+/* ---------- (2) AI พิจารณาอนุมัติ ---------- */
+
+const DECIDE_AI_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['decision', 'risk', 'reasons_th', 'summary_th'],
+  properties: {
+    decision: { type: 'string', enum: ['approve', 'escalate'] },
+    risk: { type: 'string', enum: ['low', 'medium', 'high'] },
+    reasons_th: { type: 'array', items: { type: 'string' } },
+    summary_th: { type: 'string' },
+  },
+};
+
+const DECIDE_AI_SYSTEM = [
+  'You are the dispatcher who reviews protection-vehicle (รถคุ้มครอง) bookings of Plan B Media before the vehicle is requested from EXAT or BEM.',
+  'Crews install products on, or inspect, advertising signs on Bangkok expressways, normally at night (about 21.00–05.00 น.). Approve routine bookings yourself;',
+  'escalate to a human admin when anything needs judgement. Escalate when: the job type does not fit the places or media types; the note asks for something unusual',
+  '(extra vehicles, daytime work, special permission, urgent same-day change, a complaint); the time is outside the night window or unclear;',
+  'the same night already has many bookings on the same expressway for this provider (sameNight); the requester has many recent cancellations;',
+  'an edit removes or moves places already written to the cost table (logged); the text looks unfinished, garbled or like a test; codeChecks lists problems.',
+  'Money is calculated by code, never by you. Use risk "low" only when you would approve without hesitation.',
+  'reasons_th: up to 4 short Thai sentences, each naming one concrete thing the admin should check (empty when approving). summary_th: one short Thai sentence.',
+].join('\n');
+
+/** กฎของโค้ด — ทุกข้อต้องผ่าน AI ถึงอนุมัติเองได้ (คืนรายการเหตุผลที่ไม่ผ่าน) */
+function aiGuard_(b, all, locs) {
+  const out = [];
+  const today = todayIso_();
+  if (b.status !== 'pending') out.push('สถานะไม่ใช่รออนุมัติ');
+  if (b.date < today) out.push('วันที่ใช้รถผ่านมาแล้ว');
+  const limit = new Date(); limit.setDate(limit.getDate() + AI_AUTO_MAX_DAYS_AHEAD);
+  if (b.date > Utilities.formatDate(limit, CONFIG.TIMEZONE, 'yyyy-MM-dd')) out.push('จองล่วงหน้าเกิน ' + AI_AUTO_MAX_DAYS_AHEAD + ' วัน');
+  const places = placeLines_(b.places);
+  if (places.length > AI_AUTO_MAX_PLACES) out.push('จุดที่ไปมากกว่า ' + AI_AUTO_MAX_PLACES + ' จุด');
+  const typed = places.filter(p => !locByPlace_(locs, p));
+  if (typed.length) out.push('มีจุดที่พิมพ์เอง ไม่อยู่ในฐานข้อมูลป้าย: ' + typed.slice(0, 3).join(', '));
+  const wrong = places.map(p => locByPlace_(locs, p)).filter(l => l && !placeAllowed_(l, b.provider));
+  if (wrong.length) out.push('มีจุดที่ไม่ใช่ของ ' + b.provider + ': ' + wrong[0].area);
+  const mine = {};
+  places.forEach(p => { mine[norm_(p)] = true; });
+  const dup = all.find(x => x.id !== b.id && x.status !== 'cancelled' && x.status !== 'rejected' && x.date === b.date && placeLines_(x.places).some(p => mine[norm_(p)]));
+  if (dup) out.push('วันเดียวกันมีการจองไปจุดเดียวกันอยู่แล้ว (' + (dup.jobType || dup.title) + ')');
+  if (b.loggedRows && placeLines_(b.removedPlaces).length) out.push('มีการเอาจุดที่บันทึกลงตารางแล้วออก');
+  if (aiAutoCount_().n >= AI_AUTO_DAILY_CAP) out.push('วันนี้ AI อนุมัติอัตโนมัติครบ ' + AI_AUTO_DAILY_CAP + ' รายการแล้ว');
+  return out;
+}
+
+function aiAutoCount_() {
+  const day = todayIso_();
+  let c = null;
+  try { c = JSON.parse(PropertiesService.getScriptProperties().getProperty(AI_AUTO_COUNT_PROP) || 'null'); } catch (err) { c = null; }
+  return c && c.day === day ? { day, n: Number(c.n) || 0 } : { day, n: 0 };
+}
+
+function aiAutoBump_() {
+  const c = aiAutoCount_();
+  c.n += 1;
+  PropertiesService.getScriptProperties().setProperty(AI_AUTO_COUNT_PROP, JSON.stringify(c));
+}
+
+/** ข้อมูลที่ส่งให้ AI พิจารณา — ไม่มีชื่อ เบอร์ อีเมลของใคร */
+function aiDecideInput_(b, all, locs, guard) {
+  const types = placeTypesOf_(b);
+  const logged = {};
+  loggedPlaces_(b).forEach(p => { logged[norm_(p)] = (logged[norm_(p)] || 0) + 1; });
+  const places = placeLines_(b.places).map((p, i) => {
+    const loc = locByPlace_(locs, p);
+    const k = norm_(p);
+    const isLogged = logged[k] > 0 && logged[k]--;
+    return { place: p, inDatabase: !!loc, owner: loc ? locOwner_(loc) : '', expressway: loc ? loc.expressway : '', mediaType: types[i] || '', logged: !!isLogged };
+  });
+  const night = all.filter(x => x.id !== b.id && x.status !== 'cancelled' && x.status !== 'rejected' && x.date === b.date);
+  const since = new Date(); since.setDate(since.getDate() - 60);
+  const sinceIso = Utilities.formatDate(since, CONFIG.TIMEZONE, 'yyyy-MM-dd');
+  const hist = all.filter(x => x.id !== b.id && x.requestedBy === b.requestedBy && x.date >= sinceIso);
+  return {
+    kind: b.changeFrom ? (pendingMove_(b) ? 'date move of an approved booking' : 'edit of an approved booking') : b.reviewedBy ? 'resubmitted after rejection' : 'new booking',
+    provider: b.provider, date: b.date, weekday: Utilities.formatDate(parseDate_(b.date), CONFIG.TIMEZONE, 'EEEE'), time: b.time,
+    expressway: b.expressway, meetingPoint: b.meetingPoint, jobType: b.jobType, jobCategory: b.jobCategory || jobCategoryOf_(b.jobType),
+    places, note: maskPersonal_(b.note), changes: b.changeFrom ? fieldChanges_(b) : [],
+    removedLoggedPlaces: placeLines_(b.removedPlaces), addedPlaces: placeLines_(b.addedPlaces),
+    sameNight: { bookings: night.length, sameProvider: night.filter(x => x.provider === b.provider).length,
+      sameExpressway: night.filter(x => x.provider === b.provider && x.expressway && x.expressway === b.expressway).length },
+    requesterLast60Days: { approved: hist.filter(x => x.status === 'approved').length, cancelled: hist.filter(x => x.status === 'cancelled').length,
+      rejected: hist.filter(x => x.status === 'rejected').length },
+    codeChecks: guard,
+  };
+}
+
+/**
+ * AI พิจารณาการจองที่รออนุมัติ → { skipped, decided, auto, risk, reasons, summary, guard, result }
+ * auto = อนุมัติแล้ว (result = ผลจาก reviewBookingAs_) · ไม่ auto = รอผู้ดูแลระบบ (บันทึกเหตุผลไว้ในการจอง)
+ */
+function aiDecideBooking_(id) {
+  const out = { skipped: false, decided: false, auto: false, risk: '', reasons: [], summary: '', guard: [], result: null, error: '' };
+  const cfg = aiConfig_();
+  if (!aiAutoEnabled_() || !cfg.enabled || !cfg.key) return Object.assign(out, { skipped: true });
+  const t0 = Date.now();
+  const sh = bookingsSheet_();
+  const all = readBookings_(sh);
+  const b = all.find(x => x.id === String(id || ''));
+  if (!b || b.status !== 'pending') return Object.assign(out, { skipped: true });
+  const locs = sharedAppData_().locations;
+  out.guard = aiGuard_(b, all, locs);
+  let usage = null;
+  let model = cfg.model;
+  try {
+    const r = aiCall_(cfg, DECIDE_AI_SYSTEM, 'Booking to review (JSON):\n' + JSON.stringify(aiDecideInput_(b, all, locs, out.guard)), DECIDE_AI_SCHEMA, 1024);
+    const p = r.parsed || {};
+    usage = r.usage;
+    model = r.model;
+    out.decided = true;
+    out.risk = ['low', 'medium', 'high'].indexOf(p.risk) >= 0 ? p.risk : 'high';
+    out.reasons = (Array.isArray(p.reasons_th) ? p.reasons_th : []).map(x => String(x || '').trim().slice(0, 200)).filter(Boolean).slice(0, 4);
+    out.summary = String(p.summary_th || '').trim().slice(0, 300);
+    out.auto = p.decision === 'approve' && out.risk === 'low' && !out.guard.length;
+    if (!out.auto && p.decision === 'approve' && !out.reasons.length && !out.guard.length) out.reasons = ['AI ประเมินความเสี่ยงระดับ' + ({ medium: 'กลาง', high: 'สูง' }[out.risk] || out.risk) + ' — ให้ผู้ดูแลระบบตรวจ'];
+  } catch (err) {
+    out.error = String((err && err.message) || err).slice(0, 300);
+  }
+  const rec = { at: nowText_(), result: out.auto ? 'approved' : out.decided ? 'escalated' : 'error', risk: out.risk,
+    reasons: out.guard.concat(out.reasons).slice(0, 6), summary: out.summary || (out.error ? 'AI ไม่ตอบ — รอผู้ดูแลระบบ' : ''), model };
+  withLock_(() => {
+    const cur = readBookings_(sh).find(x => x.id === b.id);
+    if (cur) { cur.aiDecision = JSON.stringify(rec); writeBooking_(sh, cur.row, cur); }
+  });
+  if (out.auto) {
+    try {
+      out.result = reviewBookingAs_(AI_REVIEWER, b.id, 'approved', 'อนุมัติโดย AI' + (out.summary ? ' — ' + out.summary : ''), true);
+      if (out.result) aiAutoBump_(); else out.auto = false;
+    } catch (err) {
+      out.auto = false;
+      out.error = 'อนุมัติอัตโนมัติไม่สำเร็จ: ' + String((err && err.message) || err).slice(0, 250);
+    }
+  }
+  try {
+    audit_(AI_REVIEWER.username, 'ai_decision', BOOKING_SHEET, b.row, { id: b.id, result: out.auto ? 'approved' : rec.result, risk: out.risk,
+      guard: out.guard.length, reasons: rec.reasons.join(' | ').slice(0, 400), provider: cfg.provider, model,
+      input_tokens: (usage && usage.input) || 0, output_tokens: (usage && usage.output) || 0, ms: Date.now() - t0, error: out.error });
+  } catch (err) {
+    console.error('ai decision audit failed', err);
   }
   return out;
 }
