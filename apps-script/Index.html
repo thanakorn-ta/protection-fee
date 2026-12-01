@@ -4480,9 +4480,10 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     if (S.bkMove && !moved && !minusPlaces(lines(data.places), S.bkOrig).length && !minusPlaces(S.bkOrig, lines(data.places)).length) {
       return bad(form.date, 'ยังไม่ได้เปลี่ยนวันที่ — เลือกวันที่ใหม่ที่ต้องการย้ายไป');
     }
-    var infoSame = ['meetingPoint', 'expressway', 'jobType', 'worker', 'phone', 'note'].every(function (k) { return norm(data[k] || '') === norm(S.bk[k] || ''); }) &&
+    // จองใหม่ไม่มีการจองเดิม (S.bk = null) — เทียบเฉพาะตอนแก้ไขการจองที่อนุมัติแล้ว
+    var infoSame = !!S.bk && ['meetingPoint', 'expressway', 'jobType', 'worker', 'phone', 'note'].every(function (k) { return norm(data[k] || '') === norm(S.bk[k] || ''); }) &&
       (!S.bk.mediaType || data.mediaType === S.bk.mediaType);
-    if (adding && !moved && S.bk.status === 'approved' && infoSame && data.places === lines(S.bk.places).join('\n') && (data.placeTypes || '') === (S.bk.placeTypes || '')) {
+    if (adding && !moved && S.bk.status === 'approved' && infoSame && data.places === lines(S.bk.places).join('\n') && placeTypesOf(data).join('\n') === placeTypesOf(S.bk).join('\n')) {
       return bad($('#bk-place-pick'), 'ยังไม่ได้แก้ไข — แก้ข้อมูล ย้ายวันที่ หรือแก้ เอาออก แทรกจุดที่ไปอย่างน้อย 1 อย่าง');
     }
     if (!data.worker.trim()) return bad(form.worker.hidden ? form.querySelector('[data-pick="worker"]') : form.worker, 'กรุณาเลือกหรือกรอกชื่อผู้เข้างาน');

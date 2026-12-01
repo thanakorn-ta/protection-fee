@@ -1150,7 +1150,8 @@ function saveBooking(token, form) {
       // (ไม่นับ jobCategory / title ที่คำนวณจากประเภทงาน · Media Type หลักของการจองเก่าที่ว่างไว้ไม่นับ)
       const infoChanged = BOOKING_INFO_FIELDS.some(([k, label]) => label && !(k === 'mediaType' && !b.mediaType) &&
         norm_(f[k] === undefined ? '' : f[k]) !== norm_(b[k] || '')) ||
-        String(f.placeTypes || '') !== String(b.placeTypes || '') || f.places !== b.places;
+        // ชนิดป้ายเทียบค่าที่ใช้จริง — การจองเก่าที่ placeTypes ว่าง (= ตามฐานข้อมูลป้าย / mediaType) ไม่นับว่าแก้ เมื่อหน้าเว็บส่งค่าเดิมมาครบทุกจุด
+        placeTypesOf_(f).join('\n') !== placeTypesOf_(b).join('\n') || f.places !== b.places;
       if (addOnly && b.status === 'approved' && !moved && !added.length && !removedNow.length && !infoChanged) {
         throw new Error('ยังไม่ได้แก้ไข — แก้ข้อมูล ย้ายวันที่ หรือแก้ เพิ่ม แทรกจุดที่ไปอย่างน้อย 1 อย่าง');
       }
