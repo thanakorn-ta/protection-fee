@@ -1468,8 +1468,22 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
   }
 
   // ---------- storage (อาจใช้ไม่ได้ในบางเบราว์เซอร์) ----------
-  function saveToken(t) { try { t ? sessionStorage.setItem('pf_token', t) : sessionStorage.removeItem('pf_token'); } catch (e) {} }
-  function loadToken() { try { return sessionStorage.getItem('pf_token'); } catch (e) { return null; } }
+  // โทเคนเข้าสู่ระบบเก็บใน localStorage — ปิดแท็บ / ปิดแอปแล้วเปิดใหม่ยังอยู่ (เซิร์ฟเวอร์ให้อยู่ได้ 30 วันนับจากใช้ล่าสุด)
+  // เบราว์เซอร์ที่ปิด localStorage ไว้ ใช้ sessionStorage แทน (อยู่จนปิดแท็บ) · ออกจากระบบ = ลบทั้งสองที่
+  function saveToken(t) {
+    var stored = false;
+    try { if (t) { localStorage.setItem('pf_token', t); stored = true; } else localStorage.removeItem('pf_token'); } catch (e) { /* ใช้ sessionStorage */ }
+    try { if (t && !stored) sessionStorage.setItem('pf_token', t); else sessionStorage.removeItem('pf_token'); } catch (e) { /* ไม่เป็นไร */ }
+  }
+  function loadToken() {
+    var t = null;
+    try { t = localStorage.getItem('pf_token'); } catch (e) { t = null; }
+    if (!t) {
+      try { t = sessionStorage.getItem('pf_token'); } catch (e) { t = null; }
+      if (t) saveToken(t); // ย้ายโทเคนจากรุ่นก่อน (sessionStorage) มาเก็บถาวร
+    }
+    return t;
+  }
 
   // ---------- เรียกฝั่ง Apps Script ----------
   function api(fn) { return callApi(fn, Array.prototype.slice.call(arguments, 1), false); }
@@ -4828,9 +4842,10 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     var d = formData(form);
     if (d.newPassword !== d.confirm) return showError(form, 'รหัสผ่านใหม่ทั้งสองช่องไม่ตรงกัน');
     submitWith(form, async function () {
-      await api('changePassword', S.token, d.oldPassword, d.newPassword);
+      var res = await api('changePassword', S.token, d.oldPassword, d.newPassword);
+      if (res && res.token) { S.token = res.token; saveToken(res.token); } // เครื่องอื่นถูกออกจากระบบ เครื่องนี้ใช้ต่อได้
       form.reset();
-      toast('เปลี่ยนรหัสผ่านแล้ว');
+      toast('เปลี่ยนรหัสผ่านแล้ว — ออกจากระบบในเครื่องอื่นทั้งหมดแล้ว');
     });
   });
 
@@ -4842,7 +4857,14 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     endSession();
     showResetForm(resetToken);
   } else if (S.token) {
-    startApp().catch(function () { endSession(); });
+    startApp().catch(function (err) {
+      if (/SESSION_EXPIRED/.test(String(err && err.message))) return endSession();
+      // เน็ตหลุดตอนเปิดแอป (ไม่มีข้อมูลในเครื่อง) — ยังไม่ลบโทเคน เปิดใหม่อีกครั้งก็เข้าได้เลย
+      var keep = S.token;
+      endSession();
+      saveToken(keep);
+      toast('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ — ตรวจอินเทอร์เน็ตแล้วเปิดแอปอีกครั้ง (ไม่ต้องเข้าสู่ระบบใหม่)', true);
+    });
   } else {
     endSession();
   }

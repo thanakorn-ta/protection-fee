@@ -99,7 +99,8 @@ function logApiError_(e, message) {
     const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     if (!API_ERROR_LOG[req.fn] || /^SESSION_EXPIRED/.test(message)) return;
     const args = Array.isArray(req.args) ? req.args : [];
-    const username = CacheService.getScriptCache().get('sess_' + String(args[0] || '')) || '';
+    const sess = sessionUnpack_(CacheService.getScriptCache().get('sess_' + String(args[0] || '')));
+    const username = sess ? sess.u : '';
     const form = args[1] && typeof args[1] === 'object' ? args[1] : {};
     const id = String(form.id || (typeof args[1] === 'string' ? args[1] : '') || '').slice(0, 40);
     audit_(username || 'unknown', 'api_error', BOOKING_SHEET, '', { fn: req.fn, id, error: String(message).slice(0, 300) });
@@ -172,24 +173,25 @@ function login(form) {
   if (user.status === 'rejected') throw new Error('ผู้ดูแลระบบไม่อนุมัติบัญชีนี้ — กรุณาติดต่อผู้ดูแลระบบ');
   if (user.status !== 'active') throw new Error('บัญชีถูกระงับ กรุณาติดต่อผู้ดูแลระบบ');
 
-  const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
-  cache.put('sess_' + token, username, CONFIG.SESSION_SECONDS);
+  const token = sessionCreate_(username);
   sh.getRange(user.row, USER_HEADERS.indexOf('lastLogin') + 1).setValue(new Date());
   return { token, user: publicUser_(user) };
 }
 
 function logout(token) {
-  if (token) CacheService.getScriptCache().remove('sess_' + token);
+  if (token && SESSION_TOKEN_RE.test(String(token))) sessionEnd_(String(token));
   return true;
 }
 
+/** เปลี่ยนรหัสผ่าน → ออกจากระบบทุกเครื่อง แล้วให้โทเคนใหม่กับเครื่องที่กดเปลี่ยน (ไม่ต้องเข้าสู่ระบบใหม่) */
 function changePassword(token, oldPassword, newPassword) {
   const user = requireUser_(token);
   if (!verify_(String(oldPassword || ''), user)) throw new Error('รหัสผ่านเดิมไม่ถูกต้อง');
   validatePassword_(String(newPassword || ''));
   setPassword_(user, String(newPassword));
-  audit_(user.username, 'change_password', CONFIG.USERS_SHEET, user.row, {});
-  return true;
+  sessionRevokeAll_(user.username);
+  audit_(user.username, 'change_password', CONFIG.USERS_SHEET, user.row, { sessionsRevoked: true });
+  return { ok: true, token: sessionCreate_(user.username) };
 }
 
 /* ------------------------------------------------------------------ */
@@ -4788,7 +4790,7 @@ function updateUser(token, username, changes) {
   username = cleanUsername_(username);
   if (username === admin.username) throw new Error('ไม่สามารถเปลี่ยนสิทธิ์หรือสถานะของตัวเองได้');
 
-  return withLock_(() => {
+  const done = withLock_(() => {
     const sh = usersSheet_();
     const user = readUsers_(sh).find(u => u.username === username);
     if (!user) throw new Error('ไม่พบผู้ใช้');
@@ -4805,6 +4807,8 @@ function updateUser(token, username, changes) {
     audit_(admin.username, 'update_user', CONFIG.USERS_SHEET, user.row, { username, changes });
     return true;
   });
+  if (changes.status === 'disabled') sessionRevokeAll_(username); // ระงับบัญชี = ออกจากระบบทุกเครื่องทันที
+  return done;
 }
 
 /** ลบสมาชิกถาวร (ลบแถวในชีทผู้ใช้) — เฉพาะเจ้าของระบบ · เก็บข้อมูลบัญชีที่ลบไว้ใน AuditLog · ประวัติการจองยังอยู่ */
@@ -4813,7 +4817,7 @@ function deleteUser(token, username) {
   if (!isOwner_(admin)) throw new Error('ลบสมาชิกได้เฉพาะเจ้าของระบบ (ธนากร ตลับศรี) เท่านั้น');
   username = cleanUsername_(username);
   if (username === admin.username) throw new Error('ไม่สามารถลบบัญชีของตัวเองได้');
-  return withLock_(() => {
+  const done = withLock_(() => {
     const sh = usersSheet_();
     const user = readUsers_(sh).find(u => u.username === username);
     if (!user) throw new Error('ไม่พบผู้ใช้');
@@ -4825,6 +4829,8 @@ function deleteUser(token, username) {
     audit_(admin.username, 'delete_user', CONFIG.USERS_SHEET, user.row, snap);
     return { username, deleted: true };
   });
+  sessionRevokeAll_(username);
+  return done;
 }
 
 /**
@@ -4836,7 +4842,7 @@ function reviewUser(token, username, decision, role) {
   username = cleanUsername_(username);
   if (username === admin.username) throw new Error('ไม่สามารถยืนยันบัญชีของตัวเองได้');
   if (decision !== 'approve' && decision !== 'reject') throw new Error('ผลการพิจารณาไม่ถูกต้อง');
-  return withLock_(() => {
+  const done = withLock_(() => {
     const sh = usersSheet_();
     const user = readUsers_(sh).find(u => u.username === username);
     if (!user) throw new Error('ไม่พบผู้ใช้');
@@ -4854,21 +4860,25 @@ function reviewUser(token, username, decision, role) {
       { username, requestedRole: requested, role: decision === 'approve' ? finalRole : '' });
     return { username, status: decision === 'approve' ? 'active' : 'rejected', role: finalRole };
   });
+  if (decision === 'reject') sessionRevokeAll_(username);
+  return done;
 }
 
 function resetPassword(token, username) {
   const admin = requireUser_(token, true);
   username = cleanUsername_(username);
-  return withLock_(() => {
+  const temp = withLock_(() => {
     const user = readUsers_(usersSheet_()).find(u => u.username === username);
     if (!user) throw new Error('ไม่พบผู้ใช้');
-    const temp = randomPassword_();
-    setPassword_(user, temp);
+    const pw = randomPassword_();
+    setPassword_(user, pw);
     CacheService.getScriptCache().remove('fail_' + username);
     PropertiesService.getScriptProperties().deleteProperty('RESET_REQ_' + username);
     audit_(admin.username, 'reset_password', CONFIG.USERS_SHEET, user.row, { username });
-    return temp;
+    return pw;
   });
+  sessionRevokeAll_(username);
+  return temp;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4948,7 +4958,7 @@ function resetPasswordWithToken(token, newPassword) {
   validatePassword_(String(newPassword || ''));
   const cache = CacheService.getScriptCache();
   const key = 'rst_' + sha256_(token);
-  return withLock_(() => {
+  const done = withLock_(() => {
     const username = cache.get(key);
     if (!username) throw new Error('ลิงก์หมดอายุหรือถูกใช้ไปแล้ว — กรุณาขอลิงก์ใหม่');
     cache.remove(key);
@@ -4960,6 +4970,8 @@ function resetPasswordWithToken(token, newPassword) {
     audit_(username, 'reset_done', CONFIG.USERS_SHEET, user.row, { via: 'email' });
     return { message: 'ตั้งรหัสผ่านใหม่แล้ว — เข้าสู่ระบบด้วยรหัสผ่านใหม่ได้เลย', username };
   });
+  sessionRevokeAll_(done.username); // ตั้งรหัสผ่านใหม่ = ออกจากระบบทุกเครื่องที่ค้างไว้
+  return done;
 }
 
 
@@ -4968,14 +4980,170 @@ function resetPasswordWithToken(token, newPassword) {
 /* ------------------------------------------------------------------ */
 
 function requireUser_(token, adminOnly) {
+  token = String(token || '');
+  if (!SESSION_TOKEN_RE.test(token)) throw new Error('SESSION_EXPIRED: กรุณาเข้าสู่ระบบใหม่');
   const cache = CacheService.getScriptCache();
-  const username = token ? cache.get('sess_' + token) : null;
-  if (!username) throw new Error('SESSION_EXPIRED: กรุณาเข้าสู่ระบบใหม่');
-  const user = readUsers_(usersSheet_()).find(u => u.username === username);
+  const hash = sessionHash_(token);
+  let s = sessionUnpack_(cache.get('sess_' + token));
+  if (!s) {
+    // ไม่อยู่ใน CacheService (เกิน 6 ชั่วโมง / ถูกล้าง) → ดูในแท็บ Sessions
+    const found = sessionFind_(hash);
+    if (!found || found.exp < Date.now()) {
+      if (found) sessionEnd_(token);
+      throw new Error('SESSION_EXPIRED: กรุณาเข้าสู่ระบบใหม่');
+    }
+    s = { u: found.u, t: found.t };
+  }
+  if (s.t < sessionRevokedAt_(s.u)) { // เปลี่ยน / รีเซ็ตรหัสผ่าน หรือผู้ดูแลระบบระงับบัญชีหลังเข้าสู่ระบบ
+    sessionEnd_(token);
+    throw new Error('SESSION_EXPIRED: กรุณาเข้าสู่ระบบใหม่');
+  }
+  const user = readUsers_(usersSheet_()).find(u => u.username === s.u);
   if (!user || user.status !== 'active') throw new Error('SESSION_EXPIRED: บัญชีนี้ใช้งานไม่ได้แล้ว');
   if (adminOnly && user.role !== 'admin') throw new Error('เฉพาะผู้ดูแลระบบเท่านั้น');
-  cache.put('sess_' + token, username, CONFIG.SESSION_SECONDS);
+  if (s.legacy) { // session จากก่อนมีแท็บ Sessions (อยู่ใน CacheService อย่างเดียว) → ย้ายมาเก็บถาวร
+    s = { u: s.u, t: Date.now() };
+    sessionStore_(hash, s);
+  }
+  cache.put('sess_' + token, sessionPack_(s), CONFIG.SESSION_SECONDS);
+  sessionTouch_(hash);
   return user;
+}
+
+/* ---------- session ถาวร: อยู่ได้ 30 วันนับจากใช้ล่าสุด (เข้าระบบครั้งเดียว ปิดแอปแล้วเปิดใหม่ไม่ต้องกรอกอีก) ----------
+ * CacheService (สูงสุด 6 ชั่วโมง) ใช้ตรวจเร็ว · แท็บ Sessions (ซ่อน) เก็บถาวร — เก็บแค่ hash ของโทเคน ไม่เก็บโทเคนจริง
+ * เลิกใช้ทุก session ของผู้ใช้: เปลี่ยน / รีเซ็ตรหัสผ่าน · ผู้ดูแลระบบระงับ / ไม่อนุมัติ / ลบบัญชี · ออกจากระบบ = เลิกเฉพาะเครื่องนั้น */
+const SESSION_SHEET = 'Sessions';
+const SESSION_HEADERS = ['tokenHash', 'username', 'createdMs', 'lastSeen', 'expiresMs'];
+const SESSION_DAYS = 30;
+const SESSION_TOUCH_SECONDS = 6 * 60 * 60; // ต่ออายุในแท็บ Sessions ไม่เกิน 1 ครั้งต่อ 6 ชั่วโมงต่อ session
+const SESSION_TOKEN_RE = /^[0-9a-f]{64}$/i;
+const SESSION_REVOKED_PROP = 'SESS_REVOKED'; // { username: เวลาที่เลิกใช้ session ทั้งหมด (ms) }
+
+function sessionHash_(token) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, 'sess:' + token, Utilities.Charset.UTF_8)
+    .map(b => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+}
+
+function sessionPack_(s) { return JSON.stringify({ u: s.u, t: s.t }); }
+
+/** ค่าใน CacheService: {"u","t"} หรือชื่อผู้ใช้อย่างเดียว (session รุ่นก่อน) */
+function sessionUnpack_(v) {
+  if (!v) return null;
+  if (v.charAt(0) === '{') {
+    try { const o = JSON.parse(v); return o && o.u ? { u: String(o.u), t: Number(o.t) || 0 } : null; } catch (err) { return null; }
+  }
+  return { u: String(v), t: 0, legacy: true };
+}
+
+function sessionsSheet_() {
+  const ss = spreadsheet_();
+  let sh = ss.getSheetByName(SESSION_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(SESSION_SHEET);
+    sh.getRange(1, 1, 1, SESSION_HEADERS.length).setValues([SESSION_HEADERS]);
+    sh.getRange('A:E').setNumberFormat('@');
+    sh.setFrozenRows(1);
+    try { sh.hideSheet(); } catch (err) { /* ซ่อนไม่ได้ไม่เป็นไร */ }
+  }
+  return sh;
+}
+
+function sessionRows_(sh) {
+  const last = sh.getLastRow();
+  return last < 2 ? [] : sh.getRange(2, 1, last - 1, SESSION_HEADERS.length).getDisplayValues();
+}
+
+function sessionFind_(hash) {
+  const rows = sessionRows_(sessionsSheet_());
+  const i = rows.findIndex(r => r[0] === hash);
+  return i < 0 ? null : { row: i + 2, u: rows[i][1], t: Number(rows[i][2]) || 0, exp: Number(rows[i][4]) || 0 };
+}
+
+function sessionStore_(hash, s) {
+  sessionsSheet_().appendRow([hash, s.u, String(s.t), nowText_(), String(Date.now() + SESSION_DAYS * 86400000)]);
+  CacheService.getScriptCache().put('sesst_' + hash, '1', SESSION_TOUCH_SECONDS);
+}
+
+/** ใช้งานอยู่ → เลื่อนวันหมดอายุออกไปอีก SESSION_DAYS วัน */
+function sessionTouch_(hash) {
+  const cache = CacheService.getScriptCache();
+  if (cache.get('sesst_' + hash)) return;
+  try {
+    const f = sessionFind_(hash);
+    if (f) sessionsSheet_().getRange(f.row, 4, 1, 2).setValues([[nowText_(), String(Date.now() + SESSION_DAYS * 86400000)]]);
+    cache.put('sesst_' + hash, '1', SESSION_TOUCH_SECONDS);
+  } catch (err) {
+    console.error('session touch failed', err);
+  }
+}
+
+/** เข้าสู่ระบบสำเร็จ → โทเคนใหม่ (บันทึกลงแท็บ Sessions + CacheService) และล้าง session ที่หมดอายุแล้ว */
+function sessionCreate_(username) {
+  const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  const s = { u: username, t: Math.max(Date.now(), sessionRevokedAt_(username)) };
+  withLock_(() => {
+    sessionPrune_();
+    sessionStore_(sessionHash_(token), s);
+  });
+  CacheService.getScriptCache().put('sess_' + token, sessionPack_(s), CONFIG.SESSION_SECONDS);
+  return token;
+}
+
+function sessionPrune_() {
+  const sh = sessionsSheet_();
+  const now = Date.now();
+  const rows = sessionRows_(sh);
+  for (let i = rows.length - 1; i >= 0; i--) if ((Number(rows[i][4]) || 0) < now) sh.deleteRow(i + 2);
+}
+
+/** ออกจากระบบ / session ใช้ไม่ได้ → ลบเฉพาะโทเคนนี้ */
+function sessionEnd_(token) {
+  const hash = sessionHash_(token);
+  const cache = CacheService.getScriptCache();
+  cache.remove('sess_' + token);
+  cache.remove('sesst_' + hash);
+  try {
+    withLock_(() => {
+      const f = sessionFind_(hash);
+      if (f) sessionsSheet_().deleteRow(f.row);
+    });
+  } catch (err) {
+    console.error('session end failed', err);
+  }
+}
+
+function sessionRevokedMap_() {
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get(SESSION_REVOKED_PROP);
+  if (hit) { try { return JSON.parse(hit); } catch (err) { /* อ่านจาก Properties แทน */ } }
+  let map = {};
+  try { map = JSON.parse(PropertiesService.getScriptProperties().getProperty(SESSION_REVOKED_PROP) || '{}') || {}; } catch (err) { map = {}; }
+  cache.put(SESSION_REVOKED_PROP, JSON.stringify(map), 600);
+  return map;
+}
+
+function sessionRevokedAt_(username) {
+  return Number(sessionRevokedMap_()[username]) || 0;
+}
+
+/** เลิกใช้ทุก session ของผู้ใช้ (ทุกเครื่อง) — เรียกนอก withLock_ */
+function sessionRevokeAll_(username) {
+  const props = PropertiesService.getScriptProperties();
+  let map = {};
+  try { map = JSON.parse(props.getProperty(SESSION_REVOKED_PROP) || '{}') || {}; } catch (err) { map = {}; }
+  map[username] = Date.now() + 1; // +1: session ที่สร้างในมิลลิวินาทีเดียวกันก็ถูกเลิกด้วย (session ใหม่เริ่มนับจากเวลานี้ — sessionCreate_)
+  props.setProperty(SESSION_REVOKED_PROP, JSON.stringify(map));
+  CacheService.getScriptCache().put(SESSION_REVOKED_PROP, JSON.stringify(map), 600);
+  try {
+    withLock_(() => {
+      const sh = sessionsSheet_();
+      const rows = sessionRows_(sh);
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i][1] === username) sh.deleteRow(i + 2);
+    });
+  } catch (err) {
+    console.error('session revoke failed', err);
+  }
 }
 
 function usersSheet_() {
