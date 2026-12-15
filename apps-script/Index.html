@@ -185,12 +185,12 @@ html.syncing #sync-bar { opacity: 1; animation: sync-run 1.1s linear infinite; }
 @media (max-width: 640px) { .key-btn .key-label { display: none; } }
 .key-btn { position: relative; }
 .key-dot { position: absolute; top: -5px; right: -5px; width: 16px; height: 16px; border-radius: 50%; border: 2px solid #fff; background: #98A2B3; }
-.key-dot.ok { background: #12B76A; } .key-dot.limited { background: #F79009; } .key-dot.bad, .key-dot.error { background: var(--danger); }
+.key-dot.ok { background: #12B76A; } .key-dot.limited, .key-dot.busy { background: #F79009; } .key-dot.bad, .key-dot.error { background: var(--danger); }
 .key-state { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--line-soft); font-size: 14px; line-height: 1.45; }
 .key-state b { display: block; font-size: 15px; }
 .key-state .ks-ico { flex: none; width: 14px; height: 14px; margin-top: 4px; border-radius: 50%; background: #98A2B3; }
 .key-state.ok { background: #ECFDF3; border-color: #ABEFC6; } .key-state.ok .ks-ico { background: #12B76A; }
-.key-state.limited { background: var(--amber-soft); border-color: #FEDF89; } .key-state.limited .ks-ico { background: #F79009; }
+.key-state.limited, .key-state.busy { background: var(--amber-soft); border-color: #FEDF89; } .key-state.limited .ks-ico, .key-state.busy .ks-ico { background: #F79009; }
 .key-state.bad, .key-state.error { background: var(--danger-soft); border-color: #FECDCA; } .key-state.bad .ks-ico, .key-state.error .ks-ico { background: var(--danger); }
 .key-state .ks-err { color: var(--muted); font-size: 13px; word-break: break-word; }
 .key-row { display: flex; gap: 8px; }
@@ -3738,7 +3738,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
   S.aiKey = null;
   // ---- สัญลักษณ์สถานะกุญแจ: 🟢 ใช้งานได้ / 🟡 โควตาเต็มชั่วคราว / 🔴 ใช้งานไม่ได้ / ⚪ ยังไม่ทดสอบ หรือยังไม่มีกุญแจ ----
   var KEY_STATE_TEXT = {
-    ok: 'API KEY ใช้งานได้', limited: 'โควตาฟรีเต็มชั่วคราว', bad: 'API KEY ใช้งานไม่ได้', error: 'เชื่อมต่อ AI ไม่สำเร็จ',
+    ok: 'API KEY ใช้งานได้', limited: 'โควตาฟรีเต็มชั่วคราว', busy: 'AI ไม่ว่างชั่วคราว (กุญแจยังใช้ได้)', bad: 'API KEY ใช้งานไม่ได้', error: 'เชื่อมต่อ AI ไม่สำเร็จ',
     unknown: 'ยังไม่ได้ทดสอบกุญแจ', none: 'ยังไม่ได้ใส่ API KEY',
   };
   var KEY_STATE_HINT = {
@@ -4588,7 +4588,11 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     var warns = bookingWarnings(data);
     if (warns.length && !await askConfirm({ title: 'ตรวจข้อมูลก่อนส่ง', text: warns.map(function (w) { return '• ' + w; }).join('\n'), ok: 'ส่งต่อ', cancel: 'กลับไปแก้' })) return;
     submitWith(form, async function () {
-      var res = await api('saveBooking', S.token, data);
+      // AI พิจารณา + บันทึกลงตาราง + ส่งอีเมล ใช้เวลาได้ถึงราว 30 วินาที — บอกผู้ใช้ว่ายังทำงานอยู่ อย่าเพิ่งปิดหน้า
+      var slowMsg = function () { toast('🤖 AI กำลังพิจารณาการจองและบันทึกลงตาราง… อาจใช้เวลา 20–30 วินาที อย่าเพิ่งปิดหน้านี้'); };
+      var slow = setTimeout(function () { slowMsg(); slow = setInterval(slowMsg, 3500); }, 3500); // toast หายเองใน 4 วินาที — แสดงซ้ำให้ค้างไว้
+      var res;
+      try { res = await api('saveBooking', S.token, data); } finally { clearTimeout(slow); clearInterval(slow); }
       LS.set('worker', data.worker.trim());
       LS.set('bkPhone', data.phone.trim());
       var d = parseIsoDate(res.date);

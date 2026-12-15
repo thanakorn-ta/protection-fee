@@ -3622,6 +3622,9 @@ const AI_SYSTEM = [
   'if nothing is wrong, say that every row passed the checks. Use the exact rowId strings from the input.',
 ].join('\n');
 
+// AI ล่ม / คนใช้มากชั่วคราว (ไม่ใช่ปัญหากุญแจหรือโควตา) — ลองใหม่ได้
+const AI_TRANSIENT_RE = /UNAVAILABLE|high demand|overloaded|\b50[0234]\b|INTERNAL|DEADLINE_EXCEEDED/i;
+
 function aiProvider_() {
   const v = String(PropertiesService.getScriptProperties().getProperty('AI_PROVIDER') || '').trim();
   return AI_PROVIDERS[v] ? v : 'gemini';
@@ -3683,14 +3686,23 @@ function aiRows_(kind, y, m) {
 
 /** เรียก AI ตามผู้ให้บริการ — คืน { parsed, usage, model } หรือโยนข้อผิดพลาด */
 function aiCall_(cfg, system, prompt, schema, maxTokens) {
+  const once = () => cfg.provider === 'claude' ? aiCallClaude_(cfg, system, prompt, schema, maxTokens) : aiCallGemini_(cfg, system, prompt, schema, maxTokens);
   try {
-    const r = cfg.provider === 'claude' ? aiCallClaude_(cfg, system, prompt, schema, maxTokens) : aiCallGemini_(cfg, system, prompt, schema, maxTokens);
+    let r;
+    try {
+      r = once();
+    } catch (first) {
+      // ผู้ให้บริการล่มชั่วคราว (503 / high demand / overloaded) → รอ 2 วินาทีแล้วลองใหม่ 1 ครั้ง · โควตาเต็ม (429) ไม่ลองซ้ำ
+      if (!AI_TRANSIENT_RE.test(String((first && first.message) || first))) throw first;
+      Utilities.sleep(2000);
+      r = once();
+    }
     aiHealthSet_(cfg, 'ok', '', r.model);
     return r;
   } catch (err) {
     const msg = String((err && err.message) || err);
     // มี usage = AI ตอบกลับมาแล้ว (กุญแจใช้ได้) แค่ผลไม่ตรงรูปแบบ
-    const state = err && err.usage ? 'ok' : /429|RESOURCE_EXHAUSTED|rate_limit|โควตา/i.test(msg) ? 'limited'
+    const state = err && err.usage ? 'ok' : /429|RESOURCE_EXHAUSTED|rate_limit|โควตา/i.test(msg) ? 'limited' : AI_TRANSIENT_RE.test(msg) ? 'busy'
       : /\b(400|401|403|404)\b|API_KEY|PERMISSION_DENIED|UNAUTHENTICATED|authentication|invalid.*key|NOT_FOUND/i.test(msg) ? 'bad' : 'error';
     aiHealthSet_(cfg, state, state === 'ok' ? '' : msg, (err && err.model) || cfg.model);
     throw err;
@@ -4229,9 +4241,13 @@ function aiCatalog_(locs) {
     row: { id: 'L' + (i + 1), code: l.code || '', area: l.area, expressway: l.expressway || '', owner: locOwner_(l), mediaType: locMediaType_(l), meetingPoint: l.meetingPoint || '' } }));
 }
 
+/** จุดในฐานข้อมูลป้าย — รับทั้งชื่อเต็ม ("6.2 ถนนเอกมัย…") เลขป้าย ("6.2") และชื่อที่ไม่มีเลขป้ายนำหน้า (ชื่อจากประวัติตาราง EXAT / BEM) */
 function locByPlace_(locs, p) {
   const np = norm_(p);
-  return locs.find(l => norm_(l.area) === np || (l.code && norm_(l.code) === np)) || null;
+  if (!np) return null;
+  const bare = a => norm_(String(a || '').replace(/^\s*\d+(\.\d+)*\s+/, ''));
+  return locs.find(l => norm_(l.area) === np || (l.code && norm_(l.code) === np)) ||
+    locs.find(l => /^\s*\d/.test(l.area || '') && bare(l.area) === np) || null;
 }
 
 /* ---------- (1) รับงานจากข้อความ ---------- */
