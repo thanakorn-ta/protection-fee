@@ -2267,9 +2267,10 @@ function saveNotifySettings(token, form) {
 
 const SUMMARY_PROP = 'SUMMARY_MAIL';
 const SUMMARY_JOB = 'summaryMailJob';
+// ถึง: คุณอาร์ม (ผู้จัดการอาวุโส) · สำเนา: คุณเกมส์ (ผู้จัดการ) + ผู้ดูแลระบบ (ผู้รับอีเมลแจ้งเตือนการจอง) · ส่งเฉพาะรายเดือน (วันที่ 1) และรายปี (1 ม.ค.)
 const SUMMARY_DEFAULTS = {
-  to: '', cc: 'wasu.sa@planbmedia.co.th, puttipong.pa@planbmedia.co.th',
-  daily: true, monthly: true, yearly: true, hour: 8, skipEmpty: true,
+  to: 'wasu.sa@planbmedia.co.th', cc: 'puttipong.pa@planbmedia.co.th', ccAdmins: true,
+  daily: false, monthly: true, yearly: true, hour: 8, skipEmpty: true,
 };
 const SUMMARY_KINDS = ['daily', 'monthly', 'yearly'];
 const SUMMARY_KIND_TEXT = { daily: 'สรุปงานรายวัน', monthly: 'สรุปงานรายเดือน', yearly: 'สรุปงานรายปี' };
@@ -2287,6 +2288,14 @@ function summaryTo_(s) {
   const list = emailList_(s.to);
   if (list.length) return list;
   try { return adminNotifyEmails_(); } catch (err) { return []; }
+}
+
+/** สำเนา (CC): อีเมลที่ตั้งไว้ + ผู้ดูแลระบบ (ถ้าเลือก) — ไม่ซ้ำกับผู้รับ */
+function summaryCc_(s, to) {
+  let list = emailList_(s.cc).map(e => e.toLowerCase());
+  if (s.ccAdmins) { try { list = list.concat(adminNotifyEmails_()); } catch (err) { /* ไม่เป็นไร */ } }
+  const skip = (to || summaryTo_(s)).map(e => String(e).toLowerCase());
+  return uniq_(list.map(e => String(e).trim().toLowerCase())).filter(e => skip.indexOf(e) < 0);
 }
 
 function summaryIso_(d) { return Utilities.formatDate(d, CONFIG.TIMEZONE, 'yyyy-MM-dd'); }
@@ -2396,6 +2405,24 @@ function summaryDeltaHtml_(cur, prev, unit) {
   const d = summaryDelta_(cur, prev, unit);
   if (!d.main) return '<span style="color:' + d.color + '">' + summaryEsc_(d.text) + '</span>';
   return '<span style="color:' + d.color + ';font-weight:bold">' + summaryEsc_(d.main) + '</span>' + (d.pct ? '<br><span style="color:' + d.color + ';font-size:12px">' + summaryEsc_(d.pct) + '</span>' : '');
+}
+/** ประโยคภาษาไทย: "เพิ่มขึ้น 9 จุด (+100.0%)" / "ลดลง 1,200 บาท (-3.1%)" / "เท่าเดิม" */
+function summaryChangeText_(cur, prev, unit) {
+  const d = (Number(cur) || 0) - (Number(prev) || 0);
+  if (!d) return 'เท่าเดิม';
+  return (d > 0 ? 'เพิ่มขึ้น ' : 'ลดลง ') + summaryNum_(Math.abs(d)) + (unit ? ' ' + unit : '') +
+    (prev ? ' (' + (d > 0 ? '+' : '') + summaryNum_(d / prev * 100, 1) + '%)' : ' (ช่วงก่อนไม่มีข้อมูล)');
+}
+/** กล่อง "สรุปสั้น ๆ" — ประโยคที่สร้างจากตัวเลข (ไม่ใช้ AI) */
+function summaryHeadline_(lines) {
+  return '<div style="background:#FFF8E6;border:1px solid #F0D9A8;border-radius:10px;padding:12px 16px;margin:14px 0 4px">' +
+    '<div style="font-weight:bold;margin-bottom:4px">สรุปสั้น ๆ</div><ul style="margin:0;padding-left:20px">' +
+    lines.filter(Boolean).map(l => '<li style="margin:3px 0">' + summaryEsc_(l) + '</li>').join('') + '</ul></div>';
+}
+function summaryTopWay_(a) {
+  const ways = Object.keys(a.ways).sort((x, y) => a.ways[y].cost - a.ways[x].cost);
+  return ways.length ? 'สายทางที่ค่าใช้จ่ายสูงสุด: ' + ways[0] + ' ' + summaryNum_(a.ways[ways[0]].points) + ' จุด ' + summaryNum_(a.ways[ways[0]].cost) + ' บาท' +
+    (a.cost ? ' (' + summaryNum_(a.ways[ways[0]].cost / a.cost * 100, 1) + '% ของทั้งหมด)' : '') : '';
 }
 function summaryH2_(t) { return '<h2 style="font-size:16px;margin:26px 0 8px;color:#0D5C3B;border-bottom:2px solid #E3ECE7;padding-bottom:4px">' + summaryEsc_(t) + '</h2>'; }
 function summaryNote_(t) { return '<p style="margin:4px 0 10px;color:#6B7A72;font-size:12px">' + summaryEsc_(t) + '</p>'; }
@@ -2592,6 +2619,14 @@ function buildMonthlySummary_(ym, data) {
     { label: 'เฉลี่ยต่อจุด (บาท)', value: summaryNum_(cur.points ? cur.cost / cur.points : 0), sub: '<span style="color:#6B7A72">' + summaryEsc_(prevName) + ' ' + summaryNum_(prev.points ? prev.cost / prev.points : 0) + '</span>' },
     { label: 'วันที่มีงาน', value: summaryNum_(cur.workDays) + ' / ' + days, sub: '<span style="color:#6B7A72">เฉลี่ย ' + summaryNum_(cur.workDays ? cur.points / cur.workDays : 0, 1) + ' จุดต่อวันทำงาน</span>' },
   ]);
+  h += summaryHeadline_([
+    'เดือน' + summaryMonthText_(ym) + ' มีงาน ' + summaryNum_(cur.points) + ' จุด ' + summaryChangeText_(cur.points, prev.points, 'จุด') + ' จากเดือนก่อน (' + prevName + ' ' + summaryNum_(prev.points) + ' จุด)',
+    'ค่าใช้จ่ายรวม ' + summaryNum_(cur.cost) + ' บาท ' + summaryChangeText_(cur.cost, prev.cost, 'บาท') + ' จากเดือนก่อน — EXAT ' + summaryNum_(cur.exat.cost) + ' บาท · BEM ' + summaryNum_(cur.bem.cost) + ' บาท',
+    'เทียบเดือนเดียวกันปีที่แล้ว (' + lyName + '): งาน' + summaryChangeText_(cur.points, ly.points, 'จุด') + ' · ค่าใช้จ่าย' + summaryChangeText_(cur.cost, ly.cost, 'บาท'),
+    'เฉลี่ย ' + summaryNum_(cur.points ? cur.cost / cur.points : 0) + ' บาทต่อจุด · ' + summaryNum_(cur.workDays ? cur.points / cur.workDays : 0, 1) + ' จุดต่อวันที่มีงาน · ทำงาน ' + cur.workDays + ' วันจาก ' + days + ' วัน',
+    'ตั้งแต่ต้นปีถึงเดือนนี้ รวม ' + summaryNum_(ytd.points) + ' จุด ' + summaryNum_(ytd.cost) + ' บาท — ค่าใช้จ่าย' + summaryChangeText_(ytd.cost, lytd.cost, 'บาท') + ' จากช่วงเดียวกันปีก่อน',
+    summaryTopWay_(cur),
+  ]);
 
   h += summaryH2_('เทียบกับเดือนก่อนและเดือนเดียวกันปีที่แล้ว');
   const row = (label, f, unit) => [summaryEsc_(label), summaryNum_(f(cur)), summaryNum_(f(prev)), summaryDeltaHtml_(f(cur), f(prev), unit), summaryNum_(f(ly)), summaryDeltaHtml_(f(cur), f(ly), unit)];
@@ -2665,6 +2700,13 @@ function buildYearlySummary_(y, data) {
     { label: 'ค่าใช้จ่ายทั้งปี (บาท)', value: summaryNum_(cur.cost), sub: summaryDeltaHtml_(cur.cost, prev.cost, 'บาท') + ' <span style="color:#6B7A72">เทียบ' + pName + '</span>' },
     { label: 'เฉลี่ยต่อเดือน (บาท)', value: summaryNum_(cur.cost / active), sub: '<span style="color:#6B7A72">' + active + ' เดือนที่มีงาน</span>' },
     { label: 'เฉลี่ยต่อจุด (บาท)', value: summaryNum_(cur.points ? cur.cost / cur.points : 0), sub: '<span style="color:#6B7A72">' + pName + ' ' + summaryNum_(prev.points ? prev.cost / prev.points : 0) + '</span>' },
+  ]);
+  h += summaryHeadline_([
+    yName + ' มีงานทั้งหมด ' + summaryNum_(cur.points) + ' จุด ' + summaryChangeText_(cur.points, prev.points, 'จุด') + ' จาก' + pName + ' (' + summaryNum_(prev.points) + ' จุด)',
+    'ค่าใช้จ่ายรวม ' + summaryNum_(cur.cost) + ' บาท ' + summaryChangeText_(cur.cost, prev.cost, 'บาท') + ' จาก' + pName + ' — EXAT ' + summaryNum_(cur.exat.cost) + ' บาท · BEM ' + summaryNum_(cur.bem.cost) + ' บาท',
+    'เฉลี่ยเดือนละ ' + summaryNum_(cur.cost / active) + ' บาท (' + active + ' เดือนที่มีงาน) · ' + summaryNum_(cur.points ? cur.cost / cur.points : 0) + ' บาทต่อจุด',
+    mc[best].cost ? 'เดือนที่ค่าใช้จ่ายสูงสุด: ' + TH_MONTHS_FULL[best] + ' ' + summaryNum_(mc[best].cost) + ' บาท (' + summaryNum_(mc[best].points) + ' จุด)' : '',
+    summaryTopWay_(cur),
   ]);
 
   h += summaryH2_(yName + ' เทียบ' + pName);
@@ -2753,7 +2795,7 @@ function summaryMailJob() {
   if (s.yearly && d === 1 && m === 1) want.push(['yearly', String(Number(today.slice(0, 4)) - 1)]);
   if (!want.length) return [];
   const data = { entries: summaryEntries_(), bookings: summaryBookings_() };
-  const to = summaryTo_(s), cc = emailList_(s.cc);
+  const to = summaryTo_(s), cc = summaryCc_(s, to);
   return want.map(w => {
     const key = 'SUMMARY_SENT_' + w[0];
     if (props.getProperty(key) === w[1]) return { kind: w[0], ref: w[1], result: 'already sent' };
@@ -2795,7 +2837,7 @@ function summarySettingsOut_() {
   try { quota = MailApp.getRemainingDailyQuota(); } catch (err) { quota = null; }
   const last = {};
   SUMMARY_KINDS.forEach(k => { last[k] = props.getProperty('SUMMARY_SENT_' + k) || ''; });
-  return { settings: s, to: summaryTo_(s), usingNotify: !emailList_(s.to).length, cc: emailList_(s.cc), triggerOn: summaryTriggerOn_(), lastSent: last, quota };
+  return { settings: s, to: summaryTo_(s), usingNotify: !emailList_(s.to).length, cc: summaryCc_(s), triggerOn: summaryTriggerOn_(), lastSent: last, quota };
 }
 
 /** ผู้ดูแลระบบ: การตั้งค่าอีเมลสรุป */
@@ -2812,7 +2854,7 @@ function saveSummarySettings(token, form) {
   const next = {
     to: form.to === undefined ? s.to : checkEmails_(emailList_(String(form.to || '').toLowerCase().slice(0, 2000)), 'ส่งถึง').join(', '),
     cc: form.cc === undefined ? s.cc : checkEmails_(emailList_(String(form.cc || '').toLowerCase().slice(0, 2000)), 'สำเนา (CC)').join(', '),
-    daily: flag('daily'), monthly: flag('monthly'), yearly: flag('yearly'), skipEmpty: flag('skipEmpty'),
+    daily: flag('daily'), monthly: flag('monthly'), yearly: flag('yearly'), skipEmpty: flag('skipEmpty'), ccAdmins: flag('ccAdmins'),
     hour: Math.min(23, Math.max(0, Math.floor(Number(form.hour === undefined ? s.hour : form.hour)))),
   };
   if (isNaN(next.hour)) next.hour = SUMMARY_DEFAULTS.hour;
@@ -2845,7 +2887,7 @@ function setupSummary() {
   const s = summarySettings_();
   ensureSummaryTrigger_(s);
   console.log('สรุปงานทางอีเมล — ตัวตั้งเวลา: ' + (summaryTriggerOn_() ? 'เปิด ทุกวันเวลา ' + s.hour + ':00 น.' : 'ปิด') +
-    ' · ถึง: ' + summaryTo_(s).join(', ') + ' · สำเนา: ' + (s.cc || '-') + ' · โควตาอีเมลวันนี้เหลือ ' + MailApp.getRemainingDailyQuota() + ' ฉบับ');
+    ' · ถึง: ' + summaryTo_(s).join(', ') + ' · สำเนา: ' + (summaryCc_(s).join(', ') || '-') + ' · โควตาอีเมลวันนี้เหลือ ' + MailApp.getRemainingDailyQuota() + ' ฉบับ');
 }
 
 /* ------------------------------------------------------------------ */

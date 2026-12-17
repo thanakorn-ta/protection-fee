@@ -1046,18 +1046,19 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     </form>
 
     <form class="card pad side-form" id="form-summary" novalidate style="max-width:720px">
-      <h2>อีเมลสรุปงาน (รายวัน / รายเดือน / รายปี)</h2>
+      <h2>อีเมลสรุปงานรายเดือน / รายปี (ผู้จัดการ)</h2>
       <p class="sub" id="sm-summary">กำลังโหลด…</p>
       <label class="field"><span>ส่งถึง <span class="opt">(ว่าง = ผู้รับอีเมลแจ้งเตือนการจองด้านบน)</span></span>
-        <textarea name="to" rows="2" spellcheck="false" placeholder="เช่น somchai.j@planbmedia.co.th"></textarea>
+        <textarea name="to" rows="2" spellcheck="false" placeholder="เช่น wasu.sa@planbmedia.co.th"></textarea>
       </label>
-      <label class="field"><span>สำเนา (CC) ผู้จัดการ <span class="opt">(คั่นด้วย ,)</span></span>
-        <textarea name="cc" rows="2" spellcheck="false" placeholder="เช่น wasu.sa@planbmedia.co.th, puttipong.pa@planbmedia.co.th"></textarea>
+      <label class="field"><span>สำเนา (CC) <span class="opt">(คั่นด้วย ,)</span></span>
+        <textarea name="cc" rows="2" spellcheck="false" placeholder="เช่น puttipong.pa@planbmedia.co.th"></textarea>
       </label>
-      <label class="check"><input type="checkbox" name="daily"> สรุปรายวัน — ทุกเช้า สรุปงานและการจองของเมื่อวาน + งานคืนนี้</label>
+      <label class="check"><input type="checkbox" name="ccAdmins"> สำเนาถึงผู้ดูแลระบบด้วย (ผู้รับอีเมลแจ้งเตือนการจองด้านบน)</label>
+      <label class="check"><input type="checkbox" name="monthly"> สรุปรายเดือน — ส่งอัตโนมัติทุกวันที่ 1 สรุปเดือนก่อน (กราฟ เทียบเดือนก่อน / ปีที่แล้ว ค่าเฉลี่ย ค่าใช้จ่าย)</label>
+      <label class="check"><input type="checkbox" name="yearly"> สรุปรายปี — ส่งอัตโนมัติทุก 1 ม.ค. สรุปปีก่อน (กราฟรายเดือน เทียบปีก่อน)</label>
+      <label class="check"><input type="checkbox" name="daily"> สรุปรายวัน (ไม่บังคับ) — ทุกเช้า สรุปงานและการจองของเมื่อวาน + งานคืนนี้</label>
       <label class="check" style="margin-left:26px"><input type="checkbox" name="skipEmpty"> ไม่ส่งวันที่ไม่มีงานและไม่มีการจอง</label>
-      <label class="check"><input type="checkbox" name="monthly"> สรุปรายเดือน — ทุกวันที่ 1 ของเดือนก่อน (กราฟ เทียบเดือนก่อน / ปีที่แล้ว ค่าเฉลี่ย ค่าใช้จ่าย)</label>
-      <label class="check"><input type="checkbox" name="yearly"> สรุปรายปี — ทุก 1 ม.ค. ของปีก่อน (กราฟรายเดือน เทียบปีก่อน)</label>
       <label class="field" style="max-width:220px"><span>เวลาส่ง</span>
         <select name="hour"></select>
       </label>
@@ -1065,9 +1066,9 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
       <button type="submit" class="btn primary">บันทึกการตั้งค่า</button>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:16px;padding-top:14px;border-top:1px solid var(--line, #E3ECE7)">
         <select id="sm-kind" aria-label="ชนิดสรุป">
-          <option value="daily">รายวัน (เมื่อวาน)</option>
           <option value="monthly">รายเดือน (เดือนก่อน)</option>
           <option value="yearly">รายปี (ปีก่อน)</option>
+          <option value="daily">รายวัน (เมื่อวาน)</option>
         </select>
         <button type="button" class="btn sm" id="sm-preview">ดูตัวอย่าง</button>
         <button type="button" class="btn sm" id="sm-test">ส่งทดสอบถึงอีเมลของฉัน</button>
@@ -4770,14 +4771,14 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     if (!editingForm(f)) {
       f.to.value = s.to || '';
       f.cc.value = s.cc || '';
-      ['daily', 'monthly', 'yearly', 'skipEmpty'].forEach(function (k) { f[k].checked = !!s[k]; });
+      ['daily', 'monthly', 'yearly', 'skipEmpty', 'ccAdmins'].forEach(function (k) { f[k].checked = !!s[k]; });
       f.hour.value = String(s.hour);
     }
     var on = s.daily || s.monthly || s.yearly;
     var last = n.lastSent || {};
     $('#sm-summary').innerHTML = 'ส่งถึง: <b>' + esc(n.to.join(', ') || 'ยังไม่มีผู้รับ') + '</b>' + (n.usingNotify ? ' (ผู้รับอีเมลแจ้งเตือนการจอง)' : '') +
       '<br>สำเนา (CC): <b>' + esc(n.cc.join(', ') || '-') + '</b>' +
-      '<br>' + (on ? (n.triggerOn ? 'ส่งอัตโนมัติทุกวันเวลา ' + String(s.hour).padStart(2, '0') + ':00 น.' : '<span style="color:#B3261E">ยังไม่ได้เปิดตัวตั้งเวลา — กดบันทึกการตั้งค่า 1 ครั้ง</span>') : 'ปิดการส่งอัตโนมัติ') +
+      '<br>' + (on ? (n.triggerOn ? 'ส่งอัตโนมัติเวลา ' + String(s.hour).padStart(2, '0') + ':00 น. — ' + [s.monthly && 'รายเดือนทุกวันที่ 1', s.yearly && 'รายปีทุก 1 ม.ค.', s.daily && 'รายวันทุกวัน'].filter(Boolean).join(' · ') : '<span style="color:#B3261E">ยังไม่ได้เปิดตัวตั้งเวลา — กดบันทึกการตั้งค่า 1 ครั้ง</span>') : 'ปิดการส่งอัตโนมัติ') +
       (last.daily || last.monthly || last.yearly ? ' · ส่งล่าสุด: ' + [['daily', 'รายวัน'], ['monthly', 'รายเดือน'], ['yearly', 'รายปี']].filter(function (k) { return last[k[0]]; })
         .map(function (k) { return k[1] + ' ' + esc(last[k[0]]); }).join(', ') : '');
   }
@@ -4787,7 +4788,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     submitWith(form, async function () {
       renderSummary(await api('saveSummarySettings', S.token, {
         to: form.to.value, cc: form.cc.value, daily: form.daily.checked, monthly: form.monthly.checked, yearly: form.yearly.checked,
-        skipEmpty: form.skipEmpty.checked, hour: Number(form.hour.value),
+        skipEmpty: form.skipEmpty.checked, ccAdmins: form.ccAdmins.checked, hour: Number(form.hour.value),
       }));
       toast('บันทึกการตั้งค่าอีเมลสรุปงานแล้ว');
     });
