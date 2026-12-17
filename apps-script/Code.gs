@@ -72,6 +72,7 @@ const API_FUNCTIONS = {
   getAccrue, downloadAccrue, sendAccrueNow, saveAccrueSettings, getClear, downloadClear, sendClearNow,
   listHolidays, saveHoliday, deleteHoliday,
   addLocation, listUsers, updateUser, reviewUser, deleteUser, unlockBookingEdits, resetPassword, getNotifySettings, saveNotifySettings,
+  getSummarySettings, saveSummarySettings, previewSummary, sendSummaryTest,
   getPushConfig, savePushSub, removePushSub, pushInbox,
   aiCheckNow, getAiSettings, saveAiSettings, deleteAiKey, testAiKey, aiReviewBooking, aiIntakeBooking,
 };
@@ -2253,6 +2254,598 @@ function saveNotifySettings(token, form) {
   PropertiesService.getScriptProperties().setProperty(NOTIFY_PROP, JSON.stringify(s));
   audit_(user.username, 'notify_settings', '', '', s);
   return getNotifySettings(token);
+}
+
+/* ------------------------------------------------------------------ */
+/* อีเมลสรุปงาน: รายวัน (ทุกเช้า สรุปเมื่อวาน) · รายเดือน (วันที่ 1) · รายปี (1 ม.ค.)  */
+/* ------------------------------------------------------------------ */
+// ตัวเลขทั้งหมดคำนวณจากตาราง EXAT / BEM (ตามแท็บ "อัตราค่ารถคุ้มครอง") และแท็บ Bookings ด้วยโค้ด — ไม่ใช้ AI
+// เดือน = เดือนที่ลงบัญชี (คอลัมน์ "เดือน" เหมือนแดชบอร์ดและแท็บสรุปค่าใช้จ่ายรายเดือน) · วัน = คอลัมน์ "วันที่"
+// กราฟเป็นแท่งจากตาราง HTML (ไม่ใช้ JavaScript / รูปภาพ) จึงแสดงใน Gmail / Outlook / มือถือได้
+// ส่งถึง: ตามที่ตั้งไว้ (ว่าง = ผู้รับอีเมลแจ้งเตือนการจอง) · สำเนา (CC): ผู้จัดการ — ผู้ดูแลระบบแก้ได้ในหน้า "ผู้ใช้ / ตั้งค่า"
+// ส่งทดสอบจากหน้าเว็บ: ส่งถึงอีเมลของผู้กดเท่านั้น ไม่ส่งสำเนาถึงผู้จัดการ
+
+const SUMMARY_PROP = 'SUMMARY_MAIL';
+const SUMMARY_JOB = 'summaryMailJob';
+const SUMMARY_DEFAULTS = {
+  to: '', cc: 'wasu.sa@planbmedia.co.th, puttipong.pa@planbmedia.co.th',
+  daily: true, monthly: true, yearly: true, hour: 8, skipEmpty: true,
+};
+const SUMMARY_KINDS = ['daily', 'monthly', 'yearly'];
+const SUMMARY_KIND_TEXT = { daily: 'สรุปงานรายวัน', monthly: 'สรุปงานรายเดือน', yearly: 'สรุปงานรายปี' };
+const SUMMARY_WAYS = ['เฉลิมมหานคร', 'ฉลองรัช', 'ศรีรัช'];
+const SUMMARY_COLORS = { cur: '#0D5C3B', prev: '#9DB8AA', exat: '#0D5C3B', bem: '#C27A1A' };
+
+function summarySettings_() {
+  let saved = {};
+  try { saved = JSON.parse(PropertiesService.getScriptProperties().getProperty(SUMMARY_PROP) || '{}') || {}; } catch (e) { saved = {}; }
+  return Object.assign({}, SUMMARY_DEFAULTS, saved);
+}
+
+/** ผู้รับ (ถึง) — ว่าง = ผู้รับอีเมลแจ้งเตือนการจอง (หรือผู้ดูแลระบบทุกคน) */
+function summaryTo_(s) {
+  const list = emailList_(s.to);
+  if (list.length) return list;
+  try { return adminNotifyEmails_(); } catch (err) { return []; }
+}
+
+function summaryIso_(d) { return Utilities.formatDate(d, CONFIG.TIMEZONE, 'yyyy-MM-dd'); }
+function summaryYm_(y, m) { return y + '-' + String(m).padStart(2, '0'); }
+function summaryShiftYm_(ym, n) {
+  const p = ym.split('-').map(Number);
+  const t = p[0] * 12 + (p[1] - 1) + n;
+  return summaryYm_(Math.floor(t / 12), (t % 12) + 1);
+}
+function summaryAddDays_(iso, n) {
+  const p = iso.split('-').map(Number);
+  const d = new Date(Date.UTC(p[0], p[1] - 1, p[2] + n));
+  return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
+}
+/** "16 ธันวาคม 2569" */
+function summaryDayText_(iso) {
+  const p = iso.split('-').map(Number);
+  return p[2] + ' ' + TH_MONTHS_FULL[p[1] - 1] + ' ' + (p[0] + 543);
+}
+/** "ธันวาคม 2569" */
+function summaryMonthText_(ym) {
+  const p = ym.split('-').map(Number);
+  return TH_MONTHS_FULL[p[1] - 1] + ' ' + (p[0] + 543);
+}
+/** "ธ.ค. 69" */
+function summaryMonthShort_(ym) {
+  const p = ym.split('-').map(Number);
+  return THAI_MONTHS[p[1] - 1] + ' ' + String((p[0] + 543) % 100).padStart(2, '0');
+}
+
+/** แถวการใช้รถทั้งหมดของตาราง EXAT / BEM พร้อมค่าใช้จ่ายตามอัตรา (แบบเดียวกับแดชบอร์ด) */
+function summaryEntries_() {
+  const rates = readRates_();
+  const out = [];
+  ['exat', 'bem'].forEach(key => {
+    const rows = logRows_(key).rows;
+    const costs = computeCosts_(rates, key.toUpperCase(), rows);
+    rows.forEach((r, i) => {
+      if (!r.has) return;
+      const c = costs[i];
+      out.push({
+        p: key, iso: r.iso, ym: r.ym ? summaryYm_(r.ym.y, r.ym.m) : '',
+        way: String(r.expressway || '').trim(), cost: c.cost === '' ? 0 : c.cost, noRate: c.cost === '', food: c.food || 0,
+        night: key === 'exat' ? !!c.night : /คิดค่ารถ/.test(r.feeText),
+        cat: jobCategoryOf_(r.jobType), project: String(r.project || '').trim() || '(ไม่ระบุ)', place: String(r.place || '').trim() || '(ไม่ระบุ)',
+      });
+    });
+  });
+  return out;
+}
+
+function summaryAgg_(list) {
+  const side = () => ({ points: 0, cost: 0, nights: 0, food: 0 });
+  const a = { points: 0, cost: 0, nights: 0, food: 0, noRate: 0, exat: side(), bem: side(), ways: {}, cats: {}, projects: {}, days: {} };
+  const bump = (map, k, e) => { const x = map[k] || (map[k] = { points: 0, cost: 0 }); x.points++; x.cost += e.cost; };
+  list.forEach(e => {
+    a.points++; a.cost += e.cost; a.food += e.food;
+    if (e.night) a.nights++;
+    if (e.noRate) a.noRate++;
+    const s = a[e.p]; s.points++; s.cost += e.cost; s.food += e.food; if (e.night) s.nights++;
+    bump(a.ways, e.way || '(ไม่ระบุ)', e);
+    bump(a.cats, e.cat, e);
+    bump(a.projects, e.project, e);
+    if (e.iso) a.days[e.iso] = true;
+  });
+  a.workDays = Object.keys(a.days).length;
+  return a;
+}
+
+/** การจองใน Bookings — เวลาในชีทเป็น "yyyy-MM-dd HH:mm" */
+function summaryBookingsOn_(bookings, pick) {
+  const out = { created: [], approvedAdmin: [], approvedAi: [], rejected: [], cancelled: [], changed: [] };
+  bookings.forEach(b => {
+    if (pick(b.requestedAt)) out.created.push(b);
+    if (pick(b.reviewedAt)) {
+      const approved = b.status === 'approved' || (b.status === 'cancelled' && b.prevStatus === 'approved');
+      if (b.status === 'rejected') out.rejected.push(b);
+      else if (approved) (b.reviewedBy === AI_REVIEWER.username ? out.approvedAi : out.approvedAdmin).push(b);
+    }
+    if (b.status === 'cancelled' && pick(b.cancelledAt)) out.cancelled.push(b);
+    if (pick(b.changedAt)) out.changed.push(b);
+  });
+  return out;
+}
+
+function summaryBookings_() {
+  try { return readBookings_(bookingsSheet_(false)); } catch (err) { console.error('summaryBookings_', err); return []; }
+}
+
+/* ---------- ตัวช่วยสร้าง HTML ---------- */
+
+function summaryEsc_(v) { return String(v === null || v === undefined ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+function summaryNum_(n, digits) {
+  const v = Number(n) || 0;
+  return digits ? v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : Math.round(v).toLocaleString('en-US');
+}
+/** เปลี่ยนแปลงจากช่วงก่อน: "▲ 12 (+15.0%)" — ช่วงก่อนเป็น 0 แสดงเฉพาะจำนวน */
+function summaryDelta_(cur, prev, unit) {
+  const d = (Number(cur) || 0) - (Number(prev) || 0);
+  if (!d) return { text: 'เท่าเดิม', color: '#6B7A72' };
+  const pct = prev ? ' (' + (d > 0 ? '+' : '') + summaryNum_(d / prev * 100, 1) + '%)' : '';
+  return { text: (d > 0 ? '▲ ' : '▼ ') + summaryNum_(Math.abs(d)) + (unit ? ' ' + unit : '') + pct, main: (d > 0 ? '▲ ' : '▼ ') + summaryNum_(Math.abs(d)) + (unit ? ' ' + unit : ''),
+    pct: pct.trim(), color: d > 0 ? '#1A5FB4' : '#B35C00' };
+}
+/** เพิ่มขึ้น = น้ำเงิน ▲ · ลดลง = ส้ม ▼ (ไม่ตัดสินว่าดีหรือไม่ดี — ค่าใช้จ่ายเพิ่มอาจมาจากงานเพิ่ม) · % ขึ้นบรรทัดใหม่ ให้ตารางไม่กว้างเกินจอ */
+function summaryDeltaHtml_(cur, prev, unit) {
+  const d = summaryDelta_(cur, prev, unit);
+  if (!d.main) return '<span style="color:' + d.color + '">' + summaryEsc_(d.text) + '</span>';
+  return '<span style="color:' + d.color + ';font-weight:bold">' + summaryEsc_(d.main) + '</span>' + (d.pct ? '<br><span style="color:' + d.color + ';font-size:12px">' + summaryEsc_(d.pct) + '</span>' : '');
+}
+function summaryH2_(t) { return '<h2 style="font-size:16px;margin:26px 0 8px;color:#0D5C3B;border-bottom:2px solid #E3ECE7;padding-bottom:4px">' + summaryEsc_(t) + '</h2>'; }
+function summaryNote_(t) { return '<p style="margin:4px 0 10px;color:#6B7A72;font-size:12px">' + summaryEsc_(t) + '</p>'; }
+
+/** การ์ดตัวเลขหลัก: [{ label, value, sub }] */
+function summaryCards_(cards) {
+  return '<table cellpadding="0" cellspacing="0" style="border-collapse:separate;border-spacing:8px 0;margin:0 -8px"><tr>' + cards.map(c =>
+    '<td style="background:#F3F7F5;border-radius:10px;padding:12px 14px;vertical-align:top;min-width:120px">' +
+    '<div style="font-size:12px;color:#4A5A52">' + summaryEsc_(c.label) + '</div>' +
+    '<div style="font-size:22px;font-weight:bold;color:#14211B;margin:2px 0">' + summaryEsc_(c.value) + '</div>' +
+    (c.sub ? '<div style="font-size:12px">' + c.sub + '</div>' : '') + '</td>').join('') + '</tr></table>';
+}
+
+/** ตาราง: head = [หัวคอลัมน์], rows = [[ค่า (HTML ที่ escape แล้ว)]] — คอลัมน์แรกชิดซ้าย ที่เหลือชิดขวา */
+function summaryTable_(head, rows, foot) {
+  const td = (v, i, b) => '<td style="padding:5px 10px;border-bottom:1px solid #E3ECE7;text-align:' + (i ? 'right' : 'left') + ';white-space:nowrap' + (b ? ';font-weight:bold;background:#F3F7F5' : '') + '">' + v + '</td>';
+  return '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:13px;margin:4px 0 8px">' +
+    '<tr>' + head.map((h, i) => '<th style="padding:6px 10px;background:#0D5C3B;color:#fff;font-weight:normal;text-align:' + (i ? 'right' : 'left') + ';white-space:nowrap">' + summaryEsc_(h) + '</th>').join('') + '</tr>' +
+    rows.map(r => '<tr>' + r.map((v, i) => td(v, i)).join('') + '</tr>').join('') +
+    (foot ? '<tr>' + foot.map((v, i) => td(v, i, true)).join('') + '</tr>' : '') + '</table>';
+}
+
+/**
+ * กราฟแท่งแนวนอน (ตาราง HTML) — rows = [{ label, values: [ค่าชุดที่ 1, ค่าชุดที่ 2] }], series = [{ name, color }]
+ * fmt = ตัวจัดรูปตัวเลขท้ายแท่ง
+ */
+function summaryBars_(title, rows, series, fmt) {
+  const max = Math.max.apply(null, [1].concat(...rows.map(r => r.values.map(v => Number(v) || 0))));
+  const W = 280;
+  const bar = (v, color) => {
+    const w = Math.max(v > 0 ? 2 : 0, Math.round((Number(v) || 0) / max * W));
+    return '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:1px 0"><tr>' +
+      (w ? '<td width="' + w + '" style="width:' + w + 'px;height:11px;background:' + color + ';font-size:0;line-height:0">&nbsp;</td>' : '') +
+      '<td style="padding-left:6px;font-size:12px;color:#14211B;white-space:nowrap">' + summaryEsc_(fmt(v)) + '</td></tr></table>';
+  };
+  const legend = series.length > 1 ? '<div style="font-size:12px;color:#4A5A52;margin:0 0 6px">' + series.map(s =>
+    '<span style="display:inline-block;width:10px;height:10px;background:' + s.color + ';margin-right:4px"></span>' + summaryEsc_(s.name)).join(' &nbsp; ') + '</div>' : '';
+  return '<div style="margin:6px 0 14px"><div style="font-size:13px;font-weight:bold;margin:0 0 4px">' + summaryEsc_(title) + '</div>' + legend +
+    '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse">' + rows.map(r =>
+      '<tr><td style="padding:3px 10px 3px 0;font-size:12px;color:#4A5A52;white-space:nowrap;vertical-align:middle">' + summaryEsc_(r.label) + '</td><td style="padding:3px 0">' +
+      r.values.map((v, i) => bar(v, series[i].color)).join('') + '</td></tr>').join('') + '</table></div>';
+}
+
+function summaryWrap_(title, sub, body) {
+  return '<div style="font-family:Tahoma,sans-serif;font-size:14px;line-height:1.6;color:#14211B;max-width:760px">' +
+    '<div style="background:#0D5C3B;color:#fff;border-radius:10px;padding:14px 18px;margin-bottom:14px">' +
+    '<div style="font-size:19px;font-weight:bold">' + summaryEsc_(title) + '</div>' +
+    '<div style="font-size:13px;opacity:.9">' + summaryEsc_(sub) + '</div></div>' + body +
+    '<p style="margin:24px 0 0"><a href="' + summaryEsc_(appUrl_()) + '" style="display:inline-block;background:#0D5C3B;color:#fff;text-decoration:none;padding:9px 16px;border-radius:8px">เปิดระบบ Protection Fee</a></p>' +
+    '<p style="margin:14px 0 0;color:#6B7A72;font-size:12px">ตัวเลขคำนวณจากตาราง EXAT / BEM และแท็บ Bookings ตามอัตราในแท็บ "' + summaryEsc_(RATE_SHEET) +
+    '" (เดือน = เดือนที่ลงบัญชี) — สร้างเมื่อ ' + summaryEsc_(nowText_()) + ' · ระบบ Protection Fee อีเมลอัตโนมัติ ไม่ต้องตอบกลับ</p></div>';
+}
+
+/** แยกตามรถคุ้มครอง + สายทาง + ประเภทงาน + โครงการ (ใช้ในรายเดือน / รายปี) */
+function summaryBreakdown_(cur, prev, prevLabel) {
+  const money = v => summaryNum_(v);
+  let h = summaryH2_('แยกตามรถคุ้มครอง');
+  h += summaryTable_(['รถคุ้มครอง', 'จุด', 'คืน / ครั้งที่คิดค่ารถ', 'ค่าใช้จ่าย (บาท)', 'เทียบ' + prevLabel],
+    [['EXAT', cur.exat], ['BEM', cur.bem]].map(x => [x[0], money(x[1].points), money(x[1].nights), money(x[1].cost), summaryDeltaHtml_(x[1].cost, prev[x[0].toLowerCase()].cost, 'บาท')]),
+    ['รวม', money(cur.points), money(cur.nights), money(cur.cost), summaryDeltaHtml_(cur.cost, prev.cost, 'บาท')]);
+  if (cur.exat.food) h += summaryNote_('EXAT หักค่าอาหารจุดแรกของคืนแล้ว รวม ' + money(cur.exat.food) + ' บาท (คืนละ 400 บาท)');
+  const ways = uniq_(SUMMARY_WAYS.concat(Object.keys(cur.ways))).filter(w => cur.ways[w] || prev.ways[w]);
+  if (ways.length) {
+    h += summaryH2_('แยกตามสายทาง');
+    h += summaryTable_(['สายทาง', 'จุด', 'ค่าใช้จ่าย (บาท)', 'สัดส่วนค่าใช้จ่าย', 'เทียบ' + prevLabel],
+      ways.map(w => { const x = cur.ways[w] || { points: 0, cost: 0 }; const p = prev.ways[w] || { cost: 0 };
+        return [summaryEsc_(w), money(x.points), money(x.cost), cur.cost ? summaryNum_(x.cost / cur.cost * 100, 1) + '%' : '-', summaryDeltaHtml_(x.cost, p.cost, 'บาท')]; }));
+  }
+  const cats = Object.keys(cur.cats).sort((a, b) => cur.cats[b].cost - cur.cats[a].cost);
+  if (cats.length) {
+    h += summaryH2_('แยกตามประเภทงาน');
+    h += summaryTable_(['ประเภทงาน', 'จุด', 'ค่าใช้จ่าย (บาท)', 'เฉลี่ยต่อจุด (บาท)'],
+      cats.map(c => [summaryEsc_(c), money(cur.cats[c].points), money(cur.cats[c].cost), money(cur.cats[c].points ? cur.cats[c].cost / cur.cats[c].points : 0)]));
+  }
+  const projects = Object.keys(cur.projects).sort((a, b) => cur.projects[b].cost - cur.projects[a].cost).slice(0, 8);
+  if (projects.length) {
+    h += summaryBars_('ค่าใช้จ่ายตามโครงการ (สูงสุด ' + projects.length + ' อันดับ)', projects.map(p => ({ label: p, values: [cur.projects[p].cost] })),
+      [{ name: 'ค่าใช้จ่าย', color: SUMMARY_COLORS.cur }], v => summaryNum_(v) + ' บาท');
+  }
+  if (cur.noRate) h += summaryNote_('มี ' + cur.noRate + ' จุดที่ยังไม่มีอัตราค่ารถ (ไม่ได้นับค่าใช้จ่าย) — ตรวจแท็บ "' + RATE_SHEET + '"');
+  return h;
+}
+
+
+/** สรุปการจองในช่วง (ตัวเลข + ตาราง) */
+function summaryBookingStats_(on, pending) {
+  const n = x => summaryNum_(x.length);
+  const approved = on.approvedAdmin.length + on.approvedAi.length;
+  const rows = [
+    ['จองใหม่', n(on.created)],
+    ['อนุมัติแล้ว', summaryNum_(approved) + (on.approvedAi.length ? ' (AI อนุมัติเอง ' + n(on.approvedAi) + ' · ผู้ดูแลระบบ ' + n(on.approvedAdmin) + ')' : '')],
+    ['ไม่อนุมัติ', n(on.rejected)],
+    ['ยกเลิก', n(on.cancelled)],
+    ['แก้ไข / ย้ายวันที่หลังอนุมัติ', n(on.changed)],
+  ];
+  if (pending !== undefined) rows.push(['รออนุมัติอยู่ตอนนี้', summaryNum_(pending)]);
+  return summaryTable_(['การจอง', 'จำนวน'], rows.map(r => [summaryEsc_(r[0]), summaryEsc_(r[1])]));
+}
+
+/* ---------- สรุปรายวัน ---------- */
+
+/** iso = วันที่สรุป (ปกติ = เมื่อวาน) · ใช้ตาราง EXAT / BEM ของคืนวันนั้น + กิจกรรมการจองของวันนั้น + งานคืนถัดไป */
+function buildDailySummary_(iso, data) {
+  data = data || {};
+  const entries = data.entries || summaryEntries_();
+  const bookings = data.bookings || summaryBookings_();
+  const day = summaryAgg_(entries.filter(e => e.iso === iso));
+  const prevDay = summaryAgg_(entries.filter(e => e.iso === summaryAddDays_(iso, -1)));
+  const ym = iso.slice(0, 7);
+  const dom = Number(iso.slice(8, 10));
+  // เดือนนี้ถึงวันนี้ เทียบช่วงเดียวกันของเดือนก่อน (ตามคอลัมน์วันที่)
+  const mtd = summaryAgg_(entries.filter(e => e.iso && e.iso.slice(0, 7) === ym && e.iso <= iso));
+  const pym = summaryShiftYm_(ym, -1);
+  const pmtd = summaryAgg_(entries.filter(e => e.iso && e.iso.slice(0, 7) === pym && Number(e.iso.slice(8, 10)) <= dom));
+  const on = summaryBookingsOn_(bookings, t => String(t || '').slice(0, 10) === iso);
+  const pending = bookings.filter(b => b.status === 'pending').length;
+  const next = summaryAddDays_(iso, 1);
+  const upcoming = bookings.filter(b => b.date === next && (b.status === 'approved' || b.status === 'pending'));
+  const activity = on.created.length + on.approvedAdmin.length + on.approvedAi.length + on.rejected.length + on.cancelled.length + on.changed.length;
+  const empty = !day.points && !activity && !upcoming.length;
+
+  let h = summaryCards_([
+    { label: 'งานคืนนี้ (จุด)', value: summaryNum_(day.points), sub: summaryDeltaHtml_(day.points, prevDay.points, 'จุด') + ' <span style="color:#6B7A72">เทียบวันก่อน</span>' },
+    { label: 'ค่าใช้จ่าย (บาท)', value: summaryNum_(day.cost), sub: 'EXAT ' + summaryNum_(day.exat.cost) + ' · BEM ' + summaryNum_(day.bem.cost) },
+    { label: 'การจองใหม่', value: summaryNum_(on.created.length), sub: 'รออนุมัติตอนนี้ ' + summaryNum_(pending) },
+    { label: 'งานคืนถัดไป', value: summaryNum_(upcoming.length), sub: summaryEsc_(bookingDateShort_(next)) },
+  ]);
+
+  h += summaryH2_('งานที่ทำ คืนวันที่ ' + summaryDayText_(iso));
+  if (day.points) {
+    h += summaryTable_(['รถคุ้มครอง', 'จุด', 'คืน / ครั้งที่คิดค่ารถ', 'ค่าใช้จ่าย (บาท)'],
+      [['EXAT', day.exat], ['BEM', day.bem]].filter(x => x[1].points).map(x => [x[0], summaryNum_(x[1].points), summaryNum_(x[1].nights), summaryNum_(x[1].cost)]),
+      ['รวม', summaryNum_(day.points), summaryNum_(day.nights), summaryNum_(day.cost)]);
+    const ways = Object.keys(day.ways);
+    h += summaryTable_(['สายทาง', 'จุด', 'ค่าใช้จ่าย (บาท)'], ways.map(w => [summaryEsc_(w), summaryNum_(day.ways[w].points), summaryNum_(day.ways[w].cost)]));
+    if (day.exat.food) h += summaryNote_('EXAT หักค่าอาหารจุดแรกของคืนแล้ว ' + summaryNum_(day.exat.food) + ' บาท');
+  } else {
+    h += '<p style="margin:4px 0">ไม่มีงานบันทึกในตาราง EXAT / BEM ของวันนี้</p>';
+  }
+
+  h += summaryH2_('การจองวันนี้');
+  h += summaryBookingStats_(on, pending);
+  const list = on.created.concat(on.approvedAi, on.approvedAdmin, on.rejected, on.cancelled)
+    .filter((b, i, arr) => arr.findIndex(x => x.id === b.id) === i).slice(0, 20);
+  if (list.length) {
+    const st = b => ({ pending: 'รออนุมัติ', approved: b.reviewedBy === AI_REVIEWER.username ? 'AI อนุมัติ' : 'อนุมัติแล้ว', rejected: 'ไม่อนุมัติ', cancelled: 'ยกเลิก' }[b.status] || b.status);
+    h += summaryTable_(['วันที่ใช้รถ', 'ประเภทงาน', 'รถคุ้มครอง', 'จุด', 'สถานะ'],
+      list.map(b => [summaryEsc_(bookingDateShort_(b.date)), summaryEsc_(b.jobType || b.title), summaryEsc_(b.provider), summaryNum_(placeLines_(b.places).length), summaryEsc_(st(b))]));
+  }
+
+  h += summaryH2_('งานคืนถัดไป · ' + summaryDayText_(next));
+  if (upcoming.length) {
+    h += summaryTable_(['ประเภทงาน', 'รถคุ้มครอง', 'สายทาง', 'จุด', 'ผู้เข้างาน', 'สถานะ'],
+      upcoming.map(b => [summaryEsc_(b.jobType || b.title), summaryEsc_(b.provider), summaryEsc_(b.expressway), summaryNum_(placeLines_(b.places).length), summaryEsc_(b.worker), b.status === 'pending' ? 'รออนุมัติ' : 'อนุมัติแล้ว']));
+  } else {
+    h += '<p style="margin:4px 0">ยังไม่มีการจอง</p>';
+  }
+
+  h += summaryH2_('เดือน' + summaryMonthText_(ym) + ' ถึงวันนี้ (1–' + dom + ')');
+  h += summaryTable_(['', 'เดือนนี้', 'ช่วงเดียวกันเดือนก่อน', 'เปลี่ยนแปลง'], [
+    ['จุดที่ทำงาน', summaryNum_(mtd.points), summaryNum_(pmtd.points), summaryDeltaHtml_(mtd.points, pmtd.points, 'จุด')],
+    ['ค่าใช้จ่าย (บาท)', summaryNum_(mtd.cost), summaryNum_(pmtd.cost), summaryDeltaHtml_(mtd.cost, pmtd.cost, 'บาท')],
+    ['วันที่มีงาน', summaryNum_(mtd.workDays), summaryNum_(pmtd.workDays), summaryDeltaHtml_(mtd.workDays, pmtd.workDays, 'วัน')],
+    ['เฉลี่ยต่อจุด (บาท)', summaryNum_(mtd.points ? mtd.cost / mtd.points : 0), summaryNum_(pmtd.points ? pmtd.cost / pmtd.points : 0), ''],
+  ]);
+
+  const subject = '[สรุปงานรายวัน] Protection Fee ' + bookingDateShort_(iso) + ' · ' + summaryNum_(day.points) + ' จุด · ' + summaryNum_(day.cost) + ' บาท';
+  const html = summaryWrap_('สรุปงานประจำวัน', summaryDayText_(iso), h);
+  const plain = 'สรุปงานประจำวัน ' + summaryDayText_(iso) + '\n' +
+    'งาน ' + day.points + ' จุด ค่าใช้จ่าย ' + summaryNum_(day.cost) + ' บาท (EXAT ' + summaryNum_(day.exat.cost) + ' · BEM ' + summaryNum_(day.bem.cost) + ')\n' +
+    'การจองใหม่ ' + on.created.length + ' · อนุมัติ ' + (on.approvedAdmin.length + on.approvedAi.length) + ' · ไม่อนุมัติ ' + on.rejected.length + ' · ยกเลิก ' + on.cancelled.length + ' · รออนุมัติ ' + pending + '\n' +
+    'งานคืนถัดไป ' + upcoming.length + ' รายการ\nเปิดระบบ: ' + appUrl_();
+  return { kind: 'daily', ref: iso, subject, html, plain, empty, stats: { points: day.points, cost: day.cost, created: on.created.length, upcoming: upcoming.length } };
+}
+
+/* ---------- สรุปรายเดือน ---------- */
+
+function buildMonthlySummary_(ym, data) {
+  data = data || {};
+  const entries = data.entries || summaryEntries_();
+  const bookings = data.bookings || summaryBookings_();
+  const by = k => summaryAgg_(entries.filter(e => e.ym === k));
+  const y = Number(ym.slice(0, 4)), m = Number(ym.slice(5, 7));
+  const cur = by(ym), prev = by(summaryShiftYm_(ym, -1)), ly = by(summaryShiftYm_(ym, -12));
+  const days = new Date(y, m, 0).getDate();
+  const ytd = summaryAgg_(entries.filter(e => e.ym && e.ym.slice(0, 4) === String(y) && e.ym <= ym));
+  const lytd = summaryAgg_(entries.filter(e => e.ym && e.ym.slice(0, 4) === String(y - 1) && Number(e.ym.slice(5, 7)) <= m));
+  const on = summaryBookingsOn_(bookings, t => String(t || '').slice(0, 7) === ym);
+  const prevName = summaryMonthShort_(summaryShiftYm_(ym, -1)), lyName = summaryMonthShort_(summaryShiftYm_(ym, -12));
+
+  let h = summaryCards_([
+    { label: 'จุดที่ทำงาน', value: summaryNum_(cur.points), sub: summaryDeltaHtml_(cur.points, prev.points, 'จุด') + ' <span style="color:#6B7A72">เทียบ ' + summaryEsc_(prevName) + '</span>' },
+    { label: 'ค่าใช้จ่ายรวม (บาท)', value: summaryNum_(cur.cost), sub: summaryDeltaHtml_(cur.cost, prev.cost, 'บาท') + ' <span style="color:#6B7A72">เทียบ ' + summaryEsc_(prevName) + '</span>' },
+    { label: 'เฉลี่ยต่อจุด (บาท)', value: summaryNum_(cur.points ? cur.cost / cur.points : 0), sub: '<span style="color:#6B7A72">' + summaryEsc_(prevName) + ' ' + summaryNum_(prev.points ? prev.cost / prev.points : 0) + '</span>' },
+    { label: 'วันที่มีงาน', value: summaryNum_(cur.workDays) + ' / ' + days, sub: '<span style="color:#6B7A72">เฉลี่ย ' + summaryNum_(cur.workDays ? cur.points / cur.workDays : 0, 1) + ' จุดต่อวันทำงาน</span>' },
+  ]);
+
+  h += summaryH2_('เทียบกับเดือนก่อนและเดือนเดียวกันปีที่แล้ว');
+  const row = (label, f, unit) => [summaryEsc_(label), summaryNum_(f(cur)), summaryNum_(f(prev)), summaryDeltaHtml_(f(cur), f(prev), unit), summaryNum_(f(ly)), summaryDeltaHtml_(f(cur), f(ly), unit)];
+  h += summaryTable_(['', summaryMonthShort_(ym), prevName, 'เทียบเดือนก่อน', lyName, 'เทียบปีที่แล้ว'], [
+    row('จุดที่ทำงาน', a => a.points, 'จุด'),
+    row('คืน / ครั้งที่คิดค่ารถ', a => a.nights, ''),
+    row('ค่าใช้จ่ายรวม (บาท)', a => a.cost, 'บาท'),
+    row('EXAT (บาท)', a => a.exat.cost, 'บาท'),
+    row('BEM (บาท)', a => a.bem.cost, 'บาท'),
+    row('วันที่มีงาน', a => a.workDays, 'วัน'),
+  ]);
+
+  h += summaryH2_('ค่าเฉลี่ย');
+  const avg = a => [a.points ? a.cost / a.points : 0, a.nights ? a.cost / a.nights : 0, a.workDays ? a.points / a.workDays : 0, a.cost / days];
+  const ac = avg(cur), ap = avg(prev);
+  const prevDays = new Date(y, m - 1, 0).getDate();
+  ap[3] = prev.cost / prevDays;
+  h += summaryTable_(['ค่าเฉลี่ย', summaryMonthShort_(ym), prevName, 'เปลี่ยนแปลง'], [
+    ['ค่าใช้จ่ายต่อจุด (บาท)', summaryNum_(ac[0]), summaryNum_(ap[0]), summaryDeltaHtml_(ac[0], ap[0], 'บาท')],
+    ['ค่าใช้จ่ายต่อคืน / ครั้ง (บาท)', summaryNum_(ac[1]), summaryNum_(ap[1]), summaryDeltaHtml_(ac[1], ap[1], 'บาท')],
+    ['จุดต่อวันที่มีงาน', summaryNum_(ac[2], 1), summaryNum_(ap[2], 1), ''],
+    ['ค่าใช้จ่ายเฉลี่ยต่อวัน (ทั้งเดือน, บาท)', summaryNum_(ac[3]), summaryNum_(ap[3]), summaryDeltaHtml_(ac[3], ap[3], 'บาท')],
+  ]);
+
+  // กราฟ 12 เดือนล่าสุด เทียบเดือนเดียวกันปีก่อน
+  const months = [];
+  for (let i = 11; i >= 0; i--) months.push(summaryShiftYm_(ym, -i));
+  const series = [{ name: '12 เดือนล่าสุด', color: SUMMARY_COLORS.cur }, { name: 'เดือนเดียวกันปีก่อน', color: SUMMARY_COLORS.prev }];
+  h += summaryH2_('แนวโน้ม 12 เดือน');
+  h += summaryBars_('ค่าใช้จ่ายรายเดือน (บาท)', months.map(k => ({ label: summaryMonthShort_(k), values: [by(k).cost, by(summaryShiftYm_(k, -12)).cost] })), series, v => summaryNum_(v));
+  h += summaryBars_('จำนวนจุดที่ทำงานรายเดือน', months.map(k => ({ label: summaryMonthShort_(k), values: [by(k).points, by(summaryShiftYm_(k, -12)).points] })), series, v => summaryNum_(v) + ' จุด');
+
+  h += summaryH2_('สะสมตั้งแต่ต้นปี (ม.ค.–' + THAI_MONTHS[m - 1] + ' ' + (y + 543) + ')');
+  h += summaryTable_(['', 'ปี ' + (y + 543), 'ช่วงเดียวกันปี ' + (y + 542), 'เปลี่ยนแปลง'], [
+    ['จุดที่ทำงาน', summaryNum_(ytd.points), summaryNum_(lytd.points), summaryDeltaHtml_(ytd.points, lytd.points, 'จุด')],
+    ['ค่าใช้จ่ายรวม (บาท)', summaryNum_(ytd.cost), summaryNum_(lytd.cost), summaryDeltaHtml_(ytd.cost, lytd.cost, 'บาท')],
+    ['เฉลี่ยต่อเดือน (บาท)', summaryNum_(ytd.cost / m), summaryNum_(lytd.cost / m), summaryDeltaHtml_(ytd.cost / m, lytd.cost / m, 'บาท')],
+  ]);
+
+  h += summaryBreakdown_(cur, prev, 'เดือนก่อน');
+  h += summaryH2_('การจองในเดือนนี้');
+  h += summaryBookingStats_(on);
+
+  const subject = '[สรุปงานรายเดือน] Protection Fee ' + summaryMonthText_(ym) + ' · ' + summaryNum_(cur.points) + ' จุด · ' + summaryNum_(cur.cost) + ' บาท';
+  const d = summaryDelta_(cur.cost, prev.cost, 'บาท');
+  const plain = 'สรุปงานรายเดือน ' + summaryMonthText_(ym) + '\nงาน ' + cur.points + ' จุด ค่าใช้จ่าย ' + summaryNum_(cur.cost) + ' บาท (' + d.text + ' เทียบ ' + prevName + ')\n' +
+    'EXAT ' + summaryNum_(cur.exat.cost) + ' · BEM ' + summaryNum_(cur.bem.cost) + '\nเปิดระบบ: ' + appUrl_();
+  return { kind: 'monthly', ref: ym, subject, html: summaryWrap_('สรุปงานรายเดือน', summaryMonthText_(ym), h), plain, empty: !cur.points && !on.created.length,
+    stats: { points: cur.points, cost: cur.cost, prevPoints: prev.points, prevCost: prev.cost, lyCost: ly.cost } };
+}
+
+/* ---------- สรุปรายปี ---------- */
+
+function buildYearlySummary_(y, data) {
+  data = data || {};
+  y = Number(y);
+  const entries = data.entries || summaryEntries_();
+  const bookings = data.bookings || summaryBookings_();
+  const ofYear = yy => summaryAgg_(entries.filter(e => e.ym && e.ym.slice(0, 4) === String(yy)));
+  const ofMonth = k => summaryAgg_(entries.filter(e => e.ym === k));
+  const cur = ofYear(y), prev = ofYear(y - 1);
+  const on = summaryBookingsOn_(bookings, t => String(t || '').slice(0, 4) === String(y));
+  const months = Array.from({ length: 12 }, (_, i) => summaryYm_(y, i + 1));
+  const mc = months.map(ofMonth), mp = months.map(k => ofMonth(summaryShiftYm_(k, -12)));
+  const active = mc.filter(a => a.points).length || 1;
+  const yName = 'ปี ' + (y + 543), pName = 'ปี ' + (y + 542);
+  const best = mc.reduce((b, a, i) => (a.cost > mc[b].cost ? i : b), 0);
+
+  let h = summaryCards_([
+    { label: 'จุดที่ทำงานทั้งปี', value: summaryNum_(cur.points), sub: summaryDeltaHtml_(cur.points, prev.points, 'จุด') + ' <span style="color:#6B7A72">เทียบ' + pName + '</span>' },
+    { label: 'ค่าใช้จ่ายทั้งปี (บาท)', value: summaryNum_(cur.cost), sub: summaryDeltaHtml_(cur.cost, prev.cost, 'บาท') + ' <span style="color:#6B7A72">เทียบ' + pName + '</span>' },
+    { label: 'เฉลี่ยต่อเดือน (บาท)', value: summaryNum_(cur.cost / active), sub: '<span style="color:#6B7A72">' + active + ' เดือนที่มีงาน</span>' },
+    { label: 'เฉลี่ยต่อจุด (บาท)', value: summaryNum_(cur.points ? cur.cost / cur.points : 0), sub: '<span style="color:#6B7A72">' + pName + ' ' + summaryNum_(prev.points ? prev.cost / prev.points : 0) + '</span>' },
+  ]);
+
+  h += summaryH2_(yName + ' เทียบ' + pName);
+  const row = (label, f, unit, dg) => [summaryEsc_(label), summaryNum_(f(cur), dg), summaryNum_(f(prev), dg), summaryDeltaHtml_(f(cur), f(prev), unit)];
+  const pActive = mp.filter(a => a.points).length || 1;
+  h += summaryTable_(['', yName, pName, 'เปลี่ยนแปลง'], [
+    row('จุดที่ทำงาน', a => a.points, 'จุด'),
+    row('คืน / ครั้งที่คิดค่ารถ', a => a.nights, ''),
+    row('วันที่มีงาน', a => a.workDays, 'วัน'),
+    row('ค่าใช้จ่ายรวม (บาท)', a => a.cost, 'บาท'),
+    row('EXAT (บาท)', a => a.exat.cost, 'บาท'),
+    row('BEM (บาท)', a => a.bem.cost, 'บาท'),
+    row('ค่าใช้จ่ายต่อจุด (บาท)', a => (a.points ? a.cost / a.points : 0), 'บาท'),
+    [summaryEsc_('ค่าใช้จ่ายเฉลี่ยต่อเดือนที่มีงาน (บาท)'), summaryNum_(cur.cost / active), summaryNum_(prev.cost / pActive), summaryDeltaHtml_(cur.cost / active, prev.cost / pActive, 'บาท')],
+    row('จุดเฉลี่ยต่อวันที่มีงาน', a => (a.workDays ? a.points / a.workDays : 0), '', 1),
+  ]);
+  if (mc[best].cost) h += summaryNote_('เดือนที่ค่าใช้จ่ายสูงสุด: ' + summaryMonthText_(months[best]) + ' ' + summaryNum_(mc[best].cost) + ' บาท (' + summaryNum_(mc[best].points) + ' จุด)');
+
+  const series = [{ name: yName, color: SUMMARY_COLORS.cur }, { name: pName, color: SUMMARY_COLORS.prev }];
+  h += summaryH2_('รายเดือน');
+  h += summaryBars_('ค่าใช้จ่ายรายเดือน (บาท)', months.map((k, i) => ({ label: THAI_MONTHS[i], values: [mc[i].cost, mp[i].cost] })), series, v => summaryNum_(v));
+  h += summaryBars_('จำนวนจุดที่ทำงานรายเดือน', months.map((k, i) => ({ label: THAI_MONTHS[i], values: [mc[i].points, mp[i].points] })), series, v => summaryNum_(v) + ' จุด');
+  h += summaryTable_(['เดือน', 'จุด', 'EXAT (บาท)', 'BEM (บาท)', 'รวม (บาท)', 'เทียบเดือนเดียวกัน' + pName],
+    months.map((k, i) => [summaryEsc_(TH_MONTHS_FULL[i]), summaryNum_(mc[i].points), summaryNum_(mc[i].exat.cost), summaryNum_(mc[i].bem.cost), summaryNum_(mc[i].cost), summaryDeltaHtml_(mc[i].cost, mp[i].cost, 'บาท')]),
+    ['รวมทั้งปี', summaryNum_(cur.points), summaryNum_(cur.exat.cost), summaryNum_(cur.bem.cost), summaryNum_(cur.cost), summaryDeltaHtml_(cur.cost, prev.cost, 'บาท')]);
+
+  h += summaryBreakdown_(cur, prev, pName);
+  h += summaryH2_('การจองใน' + yName);
+  h += summaryBookingStats_(on);
+
+  const subject = '[สรุปงานรายปี] Protection Fee ' + yName + ' · ' + summaryNum_(cur.points) + ' จุด · ' + summaryNum_(cur.cost) + ' บาท';
+  const plain = 'สรุปงานรายปี ' + yName + '\nงาน ' + cur.points + ' จุด ค่าใช้จ่าย ' + summaryNum_(cur.cost) + ' บาท (' + summaryDelta_(cur.cost, prev.cost, 'บาท').text + ' เทียบ' + pName + ')\nเปิดระบบ: ' + appUrl_();
+  return { kind: 'yearly', ref: String(y), subject, html: summaryWrap_('สรุปงานรายปี', yName + ' (พ.ศ.) · ค.ศ. ' + y, h), plain, empty: !cur.points,
+    stats: { points: cur.points, cost: cur.cost, prevPoints: prev.points, prevCost: prev.cost } };
+}
+
+/** kind + ref ตามที่ขอ — ref ว่าง = ช่วงล่าสุดที่จบแล้ว (เมื่อวาน / เดือนก่อน / ปีก่อน) */
+function buildSummary_(kind, ref, data) {
+  const now = new Date();
+  const today = summaryIso_(now);
+  if (kind === 'daily') {
+    const iso = /^\d{4}-\d{2}-\d{2}$/.test(String(ref || '')) ? String(ref) : summaryAddDays_(today, -1);
+    return buildDailySummary_(iso, data);
+  }
+  if (kind === 'monthly') {
+    const ym = /^\d{4}-\d{2}$/.test(String(ref || '')) ? String(ref) : summaryShiftYm_(today.slice(0, 7), -1);
+    return buildMonthlySummary_(ym, data);
+  }
+  if (kind === 'yearly') {
+    const y = /^\d{4}$/.test(String(ref || '')) ? Number(ref) : Number(today.slice(0, 4)) - 1;
+    return buildYearlySummary_(y, data);
+  }
+  throw new Error('ไม่รู้จักชนิดสรุป: ' + kind);
+}
+
+/** ส่ง 1 ฉบับ + บันทึก AuditLog (action "summary_<ชนิด>") — คืนผล ไม่โยนข้อผิดพลาด */
+function sendSummaryMail_(mail, to, cc, by, test) {
+  to = uniq_((to || []).map(e => String(e).trim().toLowerCase()).filter(e => NOTIFY_EMAIL_RE.test(e)));
+  cc = uniq_((cc || []).map(e => String(e).trim().toLowerCase()).filter(e => NOTIFY_EMAIL_RE.test(e) && to.indexOf(e) < 0));
+  const detail = { kind: mail.kind, ref: mail.ref, to: to.join(', '), cc: cc.join(', '), test: !!test, result: '' };
+  try {
+    if (!to.length) detail.result = 'skipped: ไม่มีอีเมลผู้รับ';
+    else if (MailApp.getRemainingDailyQuota() < to.length + cc.length) detail.result = 'failed: โควตาอีเมลวันนี้ไม่พอ';
+    else {
+      const opts = { to: to.join(','), subject: (test ? '[ทดสอบ] ' : '') + mail.subject, body: mail.plain, htmlBody: mail.html, name: 'Protection Fee' };
+      if (cc.length) opts.cc = cc.join(',');
+      MailApp.sendEmail(opts);
+      detail.result = 'ok';
+    }
+  } catch (err) {
+    detail.result = 'failed: ' + String((err && err.message) || err).slice(0, 300);
+  }
+  try { audit_(by || 'system', 'summary_' + mail.kind, '', '', detail); } catch (err) { console.error('summary audit failed', err); }
+  return detail;
+}
+
+/** ตัวตั้งเวลารายวัน (ตามชั่วโมงที่ตั้งไว้): รายวัน = เมื่อวาน · วันที่ 1 = เดือนก่อน · 1 ม.ค. = ปีก่อน — ส่งแต่ละรอบครั้งเดียว */
+function summaryMailJob() {
+  const s = summarySettings_();
+  const props = PropertiesService.getScriptProperties();
+  const today = summaryIso_(new Date());
+  const d = Number(today.slice(8, 10)), m = Number(today.slice(5, 7));
+  const want = [];
+  if (s.daily) want.push(['daily', summaryAddDays_(today, -1)]);
+  if (s.monthly && d === 1) want.push(['monthly', summaryShiftYm_(today.slice(0, 7), -1)]);
+  if (s.yearly && d === 1 && m === 1) want.push(['yearly', String(Number(today.slice(0, 4)) - 1)]);
+  if (!want.length) return [];
+  const data = { entries: summaryEntries_(), bookings: summaryBookings_() };
+  const to = summaryTo_(s), cc = emailList_(s.cc);
+  return want.map(w => {
+    const key = 'SUMMARY_SENT_' + w[0];
+    if (props.getProperty(key) === w[1]) return { kind: w[0], ref: w[1], result: 'already sent' };
+    let mail;
+    try { mail = buildSummary_(w[0], w[1], data); } catch (err) {
+      const r = { kind: w[0], ref: w[1], result: 'failed: ' + String((err && err.message) || err).slice(0, 300) };
+      try { audit_('system', 'summary_' + w[0], '', '', r); } catch (e) { /* ไม่เป็นไร */ }
+      return r;
+    }
+    if (w[0] === 'daily' && s.skipEmpty && mail.empty) {
+      props.setProperty(key, w[1]);
+      return { kind: w[0], ref: w[1], result: 'skipped: ไม่มีงานและการจอง' };
+    }
+    const r = sendSummaryMail_(mail, to, cc, 'system');
+    if (r.result === 'ok') props.setProperty(key, w[1]);
+    return r;
+  });
+}
+
+function summaryTriggerOn_() {
+  try { return ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === SUMMARY_JOB); } catch (err) { return false; }
+}
+
+/** เปิด / ปิดตัวตั้งเวลารายวันตามการตั้งค่า (ชั่วโมงเปลี่ยน = สร้างใหม่) */
+function ensureSummaryTrigger_(s) {
+  const props = PropertiesService.getScriptProperties();
+  const sig = s.daily || s.monthly || s.yearly ? 'daily@' + s.hour : '';
+  const existing = ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === SUMMARY_JOB);
+  if (existing.length === (sig ? 1 : 0) && props.getProperty('SUMMARY_TRIGGER') === sig) return;
+  existing.forEach(t => ScriptApp.deleteTrigger(t));
+  if (sig) ScriptApp.newTrigger(SUMMARY_JOB).timeBased().everyDays(1).atHour(Number(s.hour)).inTimezone(CONFIG.TIMEZONE).create();
+  props.setProperty('SUMMARY_TRIGGER', sig);
+}
+
+function summarySettingsOut_() {
+  const s = summarySettings_();
+  const props = PropertiesService.getScriptProperties();
+  let quota = null;
+  try { quota = MailApp.getRemainingDailyQuota(); } catch (err) { quota = null; }
+  const last = {};
+  SUMMARY_KINDS.forEach(k => { last[k] = props.getProperty('SUMMARY_SENT_' + k) || ''; });
+  return { settings: s, to: summaryTo_(s), usingNotify: !emailList_(s.to).length, cc: emailList_(s.cc), triggerOn: summaryTriggerOn_(), lastSent: last, quota };
+}
+
+/** ผู้ดูแลระบบ: การตั้งค่าอีเมลสรุป */
+function getSummarySettings(token) {
+  requireUser_(token, true);
+  return summarySettingsOut_();
+}
+
+function saveSummarySettings(token, form) {
+  const user = requireUser_(token, true);
+  form = form || {};
+  const s = summarySettings_();
+  const flag = k => (form[k] === undefined ? s[k] : form[k] === true || form[k] === 'true' || form[k] === 'on');
+  const next = {
+    to: form.to === undefined ? s.to : checkEmails_(emailList_(String(form.to || '').toLowerCase().slice(0, 2000)), 'ส่งถึง').join(', '),
+    cc: form.cc === undefined ? s.cc : checkEmails_(emailList_(String(form.cc || '').toLowerCase().slice(0, 2000)), 'สำเนา (CC)').join(', '),
+    daily: flag('daily'), monthly: flag('monthly'), yearly: flag('yearly'), skipEmpty: flag('skipEmpty'),
+    hour: Math.min(23, Math.max(0, Math.floor(Number(form.hour === undefined ? s.hour : form.hour)))),
+  };
+  if (isNaN(next.hour)) next.hour = SUMMARY_DEFAULTS.hour;
+  PropertiesService.getScriptProperties().setProperty(SUMMARY_PROP, JSON.stringify(next));
+  ensureSummaryTrigger_(next);
+  audit_(user.username, 'summary_settings', '', '', next);
+  return summarySettingsOut_();
+}
+
+/** ดูตัวอย่างอีเมลสรุป (HTML) ในหน้าเว็บ — ไม่ส่งอีเมล */
+function previewSummary(token, kind, ref) {
+  requireUser_(token, true);
+  const mail = buildSummary_(String(kind || ''), ref);
+  return { kind: mail.kind, ref: mail.ref, subject: mail.subject, html: mail.html, empty: mail.empty };
+}
+
+/** ส่งทดสอบถึงอีเมลของผู้กดเท่านั้น (ไม่ส่งสำเนาถึงผู้จัดการ) */
+function sendSummaryTest(token, kind, ref) {
+  const user = requireUser_(token, true);
+  const me = String(user.email || userEmail_(user.username) || '').trim().toLowerCase();
+  if (!NOTIFY_EMAIL_RE.test(me)) throw new Error('บัญชีของคุณยังไม่มีอีเมล — เพิ่มอีเมลในบัญชีของฉันก่อน');
+  const mail = buildSummary_(String(kind || ''), ref);
+  const r = sendSummaryMail_(mail, [me], [], user.username, true);
+  if (r.result !== 'ok') throw new Error('ส่งไม่สำเร็จ — ' + r.result);
+  return { to: me, subject: '[ทดสอบ] ' + mail.subject };
+}
+
+/** รันครั้งเดียวจากตัวแก้ไข: ให้สิทธิ์ส่งอีเมล / ตัวตั้งเวลา และเปิดการส่งสรุปอัตโนมัติ */
+function setupSummary() {
+  const s = summarySettings_();
+  ensureSummaryTrigger_(s);
+  console.log('สรุปงานทางอีเมล — ตัวตั้งเวลา: ' + (summaryTriggerOn_() ? 'เปิด ทุกวันเวลา ' + s.hour + ':00 น.' : 'ปิด') +
+    ' · ถึง: ' + summaryTo_(s).join(', ') + ' · สำเนา: ' + (s.cc || '-') + ' · โควตาอีเมลวันนี้เหลือ ' + MailApp.getRemainingDailyQuota() + ' ฉบับ');
 }
 
 /* ------------------------------------------------------------------ */

@@ -1044,6 +1044,40 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
       <div class="error" data-error hidden></div>
       <button type="submit" class="btn primary">บันทึกการตั้งค่า</button>
     </form>
+
+    <form class="card pad side-form" id="form-summary" novalidate style="max-width:720px">
+      <h2>อีเมลสรุปงาน (รายวัน / รายเดือน / รายปี)</h2>
+      <p class="sub" id="sm-summary">กำลังโหลด…</p>
+      <label class="field"><span>ส่งถึง <span class="opt">(ว่าง = ผู้รับอีเมลแจ้งเตือนการจองด้านบน)</span></span>
+        <textarea name="to" rows="2" spellcheck="false" placeholder="เช่น somchai.j@planbmedia.co.th"></textarea>
+      </label>
+      <label class="field"><span>สำเนา (CC) ผู้จัดการ <span class="opt">(คั่นด้วย ,)</span></span>
+        <textarea name="cc" rows="2" spellcheck="false" placeholder="เช่น wasu.sa@planbmedia.co.th, puttipong.pa@planbmedia.co.th"></textarea>
+      </label>
+      <label class="check"><input type="checkbox" name="daily"> สรุปรายวัน — ทุกเช้า สรุปงานและการจองของเมื่อวาน + งานคืนนี้</label>
+      <label class="check" style="margin-left:26px"><input type="checkbox" name="skipEmpty"> ไม่ส่งวันที่ไม่มีงานและไม่มีการจอง</label>
+      <label class="check"><input type="checkbox" name="monthly"> สรุปรายเดือน — ทุกวันที่ 1 ของเดือนก่อน (กราฟ เทียบเดือนก่อน / ปีที่แล้ว ค่าเฉลี่ย ค่าใช้จ่าย)</label>
+      <label class="check"><input type="checkbox" name="yearly"> สรุปรายปี — ทุก 1 ม.ค. ของปีก่อน (กราฟรายเดือน เทียบปีก่อน)</label>
+      <label class="field" style="max-width:220px"><span>เวลาส่ง</span>
+        <select name="hour"></select>
+      </label>
+      <div class="error" data-error hidden></div>
+      <button type="submit" class="btn primary">บันทึกการตั้งค่า</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:16px;padding-top:14px;border-top:1px solid var(--line, #E3ECE7)">
+        <select id="sm-kind" aria-label="ชนิดสรุป">
+          <option value="daily">รายวัน (เมื่อวาน)</option>
+          <option value="monthly">รายเดือน (เดือนก่อน)</option>
+          <option value="yearly">รายปี (ปีก่อน)</option>
+        </select>
+        <button type="button" class="btn sm" id="sm-preview">ดูตัวอย่าง</button>
+        <button type="button" class="btn sm" id="sm-test">ส่งทดสอบถึงอีเมลของฉัน</button>
+      </div>
+      <p class="sub" style="margin-top:6px">ส่งทดสอบจะส่งถึงอีเมลของคุณคนเดียว ไม่ส่งสำเนาถึงผู้จัดการ</p>
+      <div id="sm-view" hidden style="margin-top:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><b id="sm-subject"></b><button type="button" class="btn sm" id="sm-close">ปิดตัวอย่าง</button></div>
+        <iframe id="sm-frame" title="ตัวอย่างอีเมลสรุป" style="width:100%;height:640px;border:1px solid #E3ECE7;border-radius:8px;margin-top:8px;background:#fff"></iframe>
+      </div>
+    </form>
   </main>
 
   <!-- บัญชีของฉัน -->
@@ -1541,7 +1575,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     try { localStorage.setItem('pf_cacheUser', username || ''); } catch (e) { /* ไม่เป็นไร */ }
   }
   // ฟอร์มตั้งค่าที่กำลังแก้อยู่ — ข้อมูลที่อัปเดตตามหลังจะไม่เขียนทับสิ่งที่พิมพ์ไว้
-  ['#form-accrue', '#form-clear', '#form-notify'].forEach(function (sel) {
+  ['#form-accrue', '#form-clear', '#form-notify', '#form-summary'].forEach(function (sel) {
     var f = $(sel);
     var mark = function () { f.dataset.dirty = '1'; };
     f.addEventListener('input', mark);
@@ -1790,7 +1824,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     S.users = [];
     if (S.ac) S.ac.data = null;
     if (S.cl) S.cl.data = null;
-    ['#form-accrue', '#form-clear', '#form-notify'].forEach(function (sel) { $(sel).dataset.dirty = ''; });
+    ['#form-accrue', '#form-clear', '#form-notify', '#form-summary'].forEach(function (sel) { $(sel).dataset.dirty = ''; });
     S.files = {};
     $('#bk-ask').hidden = true;
     $('#bk-modal').hidden = true;
@@ -4668,6 +4702,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 
   async function loadUsers() {
     loadNotify();
+    loadSummary();
     var c = !S.usersLoaded && cacheGet('users');
     if (c) { S.users = c.v; renderUsers(); }
     try {
@@ -4712,6 +4747,77 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
       }));
       toast('บันทึกการตั้งค่าอีเมลแจ้งเตือนแล้ว');
     });
+  });
+
+  // ---------- อีเมลสรุปงาน รายวัน / รายเดือน / รายปี (ผู้ดูแลระบบ) ----------
+  (function () {
+    var sel = $('#form-summary').hour;
+    for (var h = 0; h < 24; h++) sel.insertAdjacentHTML('beforeend', '<option value="' + h + '">' + String(h).padStart(2, '0') + ':00 น.</option>');
+  })();
+  async function loadSummary() {
+    var c = cacheGet('summaryMail');
+    if (c) renderSummary(c.v);
+    try {
+      var n = await api('getSummarySettings', S.token);
+      cacheSet('summaryMail', n);
+      renderSummary(n);
+    } catch (err) {
+      $('#sm-summary').textContent = errText(err);
+    }
+  }
+  function renderSummary(n) {
+    var f = $('#form-summary'), s = n.settings;
+    if (!editingForm(f)) {
+      f.to.value = s.to || '';
+      f.cc.value = s.cc || '';
+      ['daily', 'monthly', 'yearly', 'skipEmpty'].forEach(function (k) { f[k].checked = !!s[k]; });
+      f.hour.value = String(s.hour);
+    }
+    var on = s.daily || s.monthly || s.yearly;
+    var last = n.lastSent || {};
+    $('#sm-summary').innerHTML = 'ส่งถึง: <b>' + esc(n.to.join(', ') || 'ยังไม่มีผู้รับ') + '</b>' + (n.usingNotify ? ' (ผู้รับอีเมลแจ้งเตือนการจอง)' : '') +
+      '<br>สำเนา (CC): <b>' + esc(n.cc.join(', ') || '-') + '</b>' +
+      '<br>' + (on ? (n.triggerOn ? 'ส่งอัตโนมัติทุกวันเวลา ' + String(s.hour).padStart(2, '0') + ':00 น.' : '<span style="color:#B3261E">ยังไม่ได้เปิดตัวตั้งเวลา — กดบันทึกการตั้งค่า 1 ครั้ง</span>') : 'ปิดการส่งอัตโนมัติ') +
+      (last.daily || last.monthly || last.yearly ? ' · ส่งล่าสุด: ' + [['daily', 'รายวัน'], ['monthly', 'รายเดือน'], ['yearly', 'รายปี']].filter(function (k) { return last[k[0]]; })
+        .map(function (k) { return k[1] + ' ' + esc(last[k[0]]); }).join(', ') : '');
+  }
+  $('#form-summary').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var form = e.target;
+    submitWith(form, async function () {
+      renderSummary(await api('saveSummarySettings', S.token, {
+        to: form.to.value, cc: form.cc.value, daily: form.daily.checked, monthly: form.monthly.checked, yearly: form.yearly.checked,
+        skipEmpty: form.skipEmpty.checked, hour: Number(form.hour.value),
+      }));
+      toast('บันทึกการตั้งค่าอีเมลสรุปงานแล้ว');
+    });
+  });
+  $('#sm-preview').addEventListener('click', async function () {
+    var btn = this;
+    btn.disabled = true;
+    try {
+      var r = await api('previewSummary', S.token, $('#sm-kind').value, '');
+      $('#sm-subject').textContent = r.subject + (r.empty && r.kind === 'daily' ? ' (ไม่มีงานและการจอง — ถ้าเลือก "ไม่ส่งวันที่ไม่มีงาน" ไว้ วันแบบนี้จะไม่ส่ง)' : '');
+      $('#sm-frame').srcdoc = '<!doctype html><meta charset="utf-8"><body style="margin:12px">' + r.html;
+      $('#sm-view').hidden = false;
+    } catch (err) {
+      toast(errText(err), true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('#sm-close').addEventListener('click', function () { $('#sm-view').hidden = true; $('#sm-frame').srcdoc = ''; });
+  $('#sm-test').addEventListener('click', async function () {
+    var btn = this;
+    btn.disabled = true;
+    try {
+      var r = await api('sendSummaryTest', S.token, $('#sm-kind').value, '');
+      toast('ส่งทดสอบถึง ' + r.to + ' แล้ว');
+    } catch (err) {
+      toast(errText(err), true);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   var STATUS_LABEL = { active: 'ใช้งาน', pending: 'รออนุมัติ', disabled: 'ระงับ', rejected: 'ไม่อนุมัติ' };
