@@ -2425,7 +2425,10 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 
   function addPick(h) {
     if (!h || !h.place) return;
-    if (pickedIndex(h.place) >= 0) {
+    var hLoc = S.mode === 'bem' && h.known ? S.data.locations.find(function (l) { return l.area === h.place; }) : null;
+    if (hLoc && !locAllowed(hLoc, 'BEM')) {
+      toast(otherOwnerText(hLoc, 'BEM'), true); // ตาราง BEM: เฉพาะจุดสายทางศรีรัช
+    } else if (pickedIndex(h.place) >= 0) {
       toast('เลือกจุดนี้ไปแล้ว');
     } else {
       S.picks.push({
@@ -2636,6 +2639,8 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     if (!S.picks.length) { placeSearch.focus(); return showError(form, 'กรุณาเลือกสถานที่อย่างน้อย 1 จุด'); }
     for (var i = 0; i < S.picks.length; i++) {
       var p = S.picks[i];
+      var pLoc = S.mode === 'bem' ? S.data.locations.find(function (l) { return l.area === p.place; }) : null;
+      if (pLoc && !locAllowed(pLoc, 'BEM')) return showError(form, 'จุดที่ ' + (i + 1) + ': ' + otherOwnerText(pLoc, 'BEM'));
       if (!String(p.expressway).trim() || !p.project) {
         p.editing = true;
         renderPicks();
@@ -4546,15 +4551,21 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     renderPlaceList();
   });
 
-  // จุดที่ไป: แจ้งใช้รถ BEM เลือกได้เฉพาะจุดของ BEM · EXAT เฉพาะจุดของ EXAT (ฐานข้อมูลป้าย + ที่เคยบันทึกในตารางนั้น) · จุดสายทางศรีรัชเลือกได้ทั้งสองแบบ
+  // จุดที่ไป: เลือกได้ตามสายทาง — แจ้งใช้รถ BEM เฉพาะจุดสายทางศรีรัช · EXAT ได้ทุกสายทาง (ฐานข้อมูลป้าย + ที่เคยบันทึกในตารางนั้น) · จุดสายทางศรีรัชเลือกได้ทั้งสองแบบ
   // เจ้าของจุดตัดสินแบบเดียวกับ bookingToForms_ ใน Code.gs (เขตพื้นที่ขึ้นต้น BEM หรือ Media Site มี BECL / BEM)
   function locOwner(l) { return /^BEM/i.test(l.operator || '') || /BECL|BEM/i.test(l.mediaSite || '') ? 'BEM' : 'EXAT'; }
   function placeLoc(p) { return S.data.locations.find(function (l) { return l.area === p || (l.code && l.code === p); }); }
-  // รถคุ้มครองสายทางศรีรัชใช้ได้ทั้ง EXAT และ BEM — จุดสายทางนี้เลือกได้ทั้งสองแบบ (ตรงกับ placeAllowed_ ใน Code.gs)
-  var SHARED_WAY = 'ศรีรัช';
-  function locAllowed(l, provider) { return locOwner(l) === provider || norm(l.expressway || '') === norm(SHARED_WAY); }
+  // รถที่ใช้ได้ตามสายทางของจุด (ตรงกับ placeAllowed_ ใน Code.gs): เฉลิมมหานคร / ฉลองรัช = EXAT · ศรีรัช = EXAT และ BEM
+  // ช่องสายทางว่าง/ไม่รู้จัก ใช้เจ้าของป้ายแทน
+  var WAY_PROVIDERS = { 'ศรีรัช': ['EXAT', 'BEM'], 'ฉลองรัช': ['EXAT'], 'เฉลิมมหานคร': ['EXAT'] };
+  var WAY_RULE_TEXT = 'เฉลิมมหานคร / ฉลองรัช ใช้รถ EXAT · ศรีรัช ใช้ได้ทั้งรถ EXAT และ BEM';
+  function locAllowed(l, provider) {
+    var w = validWay(l.expressway);
+    return (w && WAY_PROVIDERS[w] ? WAY_PROVIDERS[w] : [locOwner(l)]).indexOf(provider) >= 0;
+  }
   function otherOwnerText(loc, provider) {
-    return '“' + loc.area + '” เป็นจุดของ ' + locOwner(loc) + ' — แจ้งใช้รถ ' + provider + ' เลือกได้เฉพาะจุดของ ' + provider + ' และจุดสายทาง' + SHARED_WAY;
+    var w = validWay(loc.expressway);
+    return '“' + loc.area + '” ' + (w ? 'อยู่สายทาง' + w : 'เป็นจุดของ ' + locOwner(loc)) + ' — แจ้งใช้รถ ' + provider + ' ไม่ได้ (' + WAY_RULE_TEXT + ')';
   }
   function bookingPlaces(provider) {
     var other = {}, seen = {}, out = [];

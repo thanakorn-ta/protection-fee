@@ -36,17 +36,41 @@ const PROJECTS = ['Flyover 2.0 EXAT', 'Flyover 2.0 BEM', 'Gateway EXAT', 'Gatewa
 // สายทางที่เลือกได้ — แถวเดิมในชีทที่ใช้ชื่ออื่นไม่ถูกแก้
 const EXPRESSWAYS = ['ศรีรัช', 'ฉลองรัช', 'เฉลิมมหานคร'];
 const BEM_EXPRESSWAY = 'ศรีรัช'; // แจ้งใช้รถ BEM เลือกได้สายเดียว
-// รถคุ้มครองสายทางศรีรัชใช้ได้ทั้ง EXAT และ BEM — จุดสายทางนี้ (ของเจ้าใดก็ได้) เลือกได้ทั้งแจ้งใช้รถ EXAT และ BEM
+// รถคุ้มครองที่ใช้ได้ตามสายทางของจุด (ไม่ใช่ตามเจ้าของป้าย): เฉลิมมหานคร / ฉลองรัช = EXAT · ศรีรัช = ทั้ง EXAT และ BEM
 const SHARED_EXPRESSWAY = 'ศรีรัช';
+const WAY_PROVIDERS = { 'ศรีรัช': ['EXAT', 'BEM'], 'ฉลองรัช': ['EXAT'], 'เฉลิมมหานคร': ['EXAT'] };
+const WAY_RULE_TEXT = 'เฉลิมมหานคร / ฉลองรัช ใช้รถ EXAT · ศรีรัช ใช้ได้ทั้งรถ EXAT และ BEM';
 
 /** เจ้าของจุดตามฐานข้อมูลป้าย: เขตพื้นที่ขึ้นต้น BEM หรือ Media Site มี BECL / BEM = BEM · นอกนั้น EXAT */
 function locOwner_(loc) {
   return /^BEM/i.test(loc.operator || '') || /BECL|BEM/i.test(loc.mediaSite || '') ? 'BEM' : 'EXAT';
 }
 
-/** จุดนี้เลือกได้ในการแจ้งใช้รถ provider หรือไม่ — จุดของเจ้านั้นเอง หรือจุดสายทางศรีรัช */
+/** รถที่ใช้กับจุดนี้ได้ — ตามสายทางในฐานข้อมูลป้าย · ช่องสายทางว่าง/ไม่รู้จัก ใช้เจ้าของป้ายแทน */
+function placeProviders_(loc) {
+  const w = validExpressway_(loc && loc.expressway);
+  return w ? WAY_PROVIDERS[w] : [locOwner_(loc)];
+}
+
+/** จุดนี้เลือกได้ในการแจ้งใช้รถ provider หรือไม่ */
 function placeAllowed_(loc, provider) {
-  return locOwner_(loc) === provider || norm_(loc.expressway) === norm_(SHARED_EXPRESSWAY);
+  return placeProviders_(loc).indexOf(provider) >= 0;
+}
+
+/** ข้อความเมื่อเลือกจุดที่ใช้รถ provider ไม่ได้ */
+function placeRuleText_(loc, provider) {
+  const w = validExpressway_(loc.expressway);
+  return '“' + loc.area + '” ' + (w ? 'อยู่สายทาง' + w : 'เป็นจุดของ ' + locOwner_(loc)) + ' — แจ้งใช้รถ ' + provider + ' ไม่ได้ (' + WAY_RULE_TEXT + ')';
+}
+
+/** บันทึกลงตาราง BEM โดยตรง: จุดในฐานข้อมูลป้ายต้องอยู่สายทางที่ใช้รถ BEM ได้ (ศรีรัช) */
+function checkLogPlaces_(key, forms) {
+  if (key !== 'bem') return;
+  const locs = readLocations_();
+  forms.forEach((f, i) => {
+    const loc = locByPlace_(locs, f.place);
+    if (loc && !placeAllowed_(loc, 'BEM')) throw new Error((forms.length > 1 ? 'จุดที่ ' + (i + 1) + ': ' : '') + placeRuleText_(loc, 'BEM'));
+  });
 }
 const BEM_FEES = ['คิดค่ารถ 1 คืน', 'BEM ไม่ได้คิดค่ารถ'];
 const PAYMENT_STATUSES = ['รอออก PR', 'เรียบร้อย', 'ฟรี'];
@@ -268,6 +292,7 @@ function addLogEntry(token, key, form) {
   checkLogKey_(key);
   const user = requireUser_(token, true); // บันทึกการใช้รถ: เฉพาะผู้ดูแลระบบ
   const f = validateLogForm_(key, form);
+  checkLogPlaces_(key, [f]);
   const r = addLogRow_(user, key, f);
   afterLogSaved_(key, [String(f.date)]);
   return { row: r.row, no: r.no, recent: recentFor_(readLog_(key).recent, user) };
@@ -289,6 +314,7 @@ function addLogEntries(token, key, common, places) {
       throw new Error('จุดที่ ' + (i + 1) + ': ' + err.message);
     }
   });
+  checkLogPlaces_(key, forms);
   const saved = forms.map(f => addLogRow_(user, key, f));
   afterLogSaved_(key, uniq_(forms.map(f => String(f.date))));
   return { saved, recent: recentFor_(readLog_(key).recent, user) };
@@ -1126,7 +1152,7 @@ function saveBooking(token, form) {
     const np = norm_(p);
     const loc = locs.find(l => norm_(l.area) === np || (l.code && norm_(l.code) === np));
     if (loc && !placeAllowed_(loc, f.provider)) {
-      throw new Error('“' + loc.area + '” เป็นจุดของ ' + locOwner_(loc) + ' — แจ้งใช้รถ ' + f.provider + ' เลือกได้เฉพาะจุดของ ' + f.provider + ' และจุดสายทาง' + SHARED_EXPRESSWAY);
+      throw new Error(placeRuleText_(loc, f.provider));
     }
   });
   const id = String((form && form.id) || '').trim();
@@ -4973,15 +4999,11 @@ function intakeDraft_(p, catalog, phone, today) {
     const typed = String((x && x.text) || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     return loc ? { place: loc.area, type: locMediaType_(loc), inDatabase: true, loc } : typed ? { place: typed, type: '', inDatabase: false, loc: null } : null;
   }).filter(x => x && !seen[norm_(x.place)] && (seen[norm_(x.place)] = true));
-  // EXAT / BEM: ตามข้อความ ถ้าไม่ระบุ ดูจากเจ้าของจุด (จุดสายทางศรีรัชใช้ได้ทั้งสองเจ้า)
-  let provider = p.provider === 'EXAT' || p.provider === 'BEM' ? p.provider : '';
-  if (!provider) {
-    const owners = places.filter(x => x.loc && norm_(x.loc.expressway) !== norm_(SHARED_EXPRESSWAY)).map(x => locOwner_(x.loc));
-    provider = owners.length && owners.every(o => o === 'BEM') ? 'BEM' : 'EXAT';
-  }
+  // EXAT / BEM: ตามข้อความ ถ้าไม่ระบุ ใช้ EXAT (รถ EXAT ใช้ได้ทุกสายทาง · BEM เฉพาะศรีรัช)
+  let provider = p.provider === 'EXAT' || p.provider === 'BEM' ? p.provider : 'EXAT';
   places = places.filter(x => {
     if (!x.loc || placeAllowed_(x.loc, provider)) return true;
-    warnings.push('“' + x.place + '” เป็นจุดของ ' + locOwner_(x.loc) + ' — แจ้งใช้รถ ' + provider + ' ไม่ได้ จึงไม่ได้ใส่ให้');
+    warnings.push(placeRuleText_(x.loc, provider) + ' จึงไม่ได้ใส่ให้');
     return false;
   });
   places.filter(x => !x.inDatabase).forEach(x => warnings.push('“' + x.place + '” ไม่พบในฐานข้อมูลป้าย — ตรวจชื่อจุดก่อนส่ง'));
@@ -5046,7 +5068,7 @@ function aiGuard_(b, all, locs) {
   const typed = places.filter(p => !locByPlace_(locs, p));
   if (typed.length) out.push('มีจุดที่พิมพ์เอง ไม่อยู่ในฐานข้อมูลป้าย: ' + typed.slice(0, 3).join(', '));
   const wrong = places.map(p => locByPlace_(locs, p)).filter(l => l && !placeAllowed_(l, b.provider));
-  if (wrong.length) out.push('มีจุดที่ไม่ใช่ของ ' + b.provider + ': ' + wrong[0].area);
+  if (wrong.length) out.push('มีจุดที่ใช้รถ ' + b.provider + ' ไม่ได้: ' + wrong[0].area);
   const mine = {};
   places.forEach(p => { mine[norm_(p)] = true; });
   const dup = all.find(x => x.id !== b.id && x.status !== 'cancelled' && x.status !== 'rejected' && x.date === b.date && placeLines_(x.places).some(p => mine[norm_(p)]));
