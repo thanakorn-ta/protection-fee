@@ -1351,7 +1351,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
         <h3><span class="fnum">2</span>จุดที่ไป <span class="req">*</span></h3>
         <p class="fhint">ค้นหาจากฐานข้อมูลป้ายหรือพิมพ์ชื่อจุดเอง → เลือก “แทรกเป็นลำดับที่” → กด “+ เพิ่ม” · ปุ่ม ↑ ↓ เลื่อนลำดับ · Media Type ของแต่ละจุดตั้งให้ตามฐานข้อมูลป้าย (เปลี่ยนได้)</p>
         <div class="place-add">
-          <input id="bk-place-pick" list="dl-bk-places" placeholder="ค้นหาป้าย เช่น 6.2 หรือพิมพ์เอง" aria-label="เลือกจุดที่ไปจากฐานข้อมูลป้าย">
+          <input id="bk-place-pick" list="dl-bk-places" placeholder="ค้นหาป้าย เช่น 6.2, ML-3, ด่าน-3 หรือพิมพ์เอง" aria-label="เลือกจุดที่ไปจากฐานข้อมูลป้าย">
           <select id="bk-place-pos" aria-label="ตำแหน่งที่เพิ่ม"></select>
           <button type="button" class="btn sm" id="bk-place-add">+ เพิ่ม</button>
         </div>
@@ -2282,6 +2282,13 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
   function fillList(id, values) {
     $(id).innerHTML = (values || []).map(function (v) { return '<option value="' + esc(v) + '"></option>'; }).join('');
   }
+  /** รายการจุดในฟอร์มจอง — ป้ายในฐานข้อมูลมีรหัสเป็น label ให้พิมพ์ ML-3 / ด่าน-3 / 6.2 แล้วเจอ */
+  function fillPlaceList(id, places) {
+    $(id).innerHTML = (places || []).map(function (p) {
+      var l = S.data.locations.find(function (x) { return x.area === p; });
+      return '<option value="' + esc(p) + '"' + (l && l.code ? ' label="' + esc(l.code) + '"' : '') + '></option>';
+    }).join('');
+  }
   function fillSelect(sel, values) {
     sel.innerHTML = (values || []).map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('');
   }
@@ -2368,7 +2375,8 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     S.data.locations.forEach(function (l) {
       var code = norm(l.code), area = norm(l.area);
       var all = norm([l.area, l.expressway, l.meetingPoint, l.road, l.mediaSite, l.operator].join(' '));
-      var score = code === nq ? 0 : area.indexOf(nq) === 0 ? 1 : code.indexOf(nq) === 0 ? 2 : all.indexOf(nq) >= 0 ? 3 : -1;
+      // เลขในชีต (Mainline 1–8 กับด่าน 1–26 ซ้ำกัน) — พิมพ์ "3" เห็นทั้ง ML-3 และ ด่าน-3 ให้เลือกเอง
+      var score = code === nq || (l.sheetCode && norm(l.sheetCode) === nq) ? 0 : area.indexOf(nq) === 0 ? 1 : code.indexOf(nq) === 0 ? 2 : all.indexOf(nq) >= 0 ? 3 : -1;
       if (score < 0 || seen[l.area]) return;
       seen[l.area] = 1;
       out.push({ score: score, place: l.area, code: l.code, expressway: l.expressway, project: projectFor(l), sub: [l.operator, l.expressway, l.size, l.meetingPoint].filter(Boolean).join(' · '), known: true });
@@ -4265,7 +4273,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     var val = form[name].value;
     $$('[data-seg="' + name + '"] [data-val]', form).forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.val === val)); });
     if (name === 'provider' && form.expressway) form.expressway.innerHTML = wayOptions(form.expressway.value, val); // BEM = ศรีรัช เท่านั้น
-    if (name === 'provider' && form.id === 'bk-form') fillList('#dl-bk-places', bookingPlaces(val));
+    if (name === 'provider' && form.id === 'bk-form') fillPlaceList('#dl-bk-places', bookingPlaces(val));
   }
   $$('#bk-form [data-seg] [data-val]').forEach(function (b) {
     b.addEventListener('click', function () {
@@ -4581,7 +4589,13 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     var v = pick.value.trim();
     if (!v) return pick.focus();
     var form = $('#bk-form');
-    var loc = S.data.locations.find(function (l) { return l.area === v || l.code === v; });
+    var loc = S.data.locations.find(function (l) { return l.area === v || norm(l.code) === norm(v); });
+    if (!loc && /^\d+$/.test(v)) {
+      // เลขล้วนจากชีต: ใช้ได้เมื่อมีป้ายเดียว — 1–8 มีทั้ง Mainline และด่าน ต้องพิมพ์ ML-n หรือ ด่าน-n
+      var same = S.data.locations.filter(function (l) { return l.sheetCode === v && l.code !== v; });
+      if (same.length > 1) { toast('เลข ' + v + ' มีหลายจุด: ' + same.map(function (l) { return l.code + ' ' + l.area; }).join(' / ') + ' — พิมพ์ ' + same.map(function (l) { return l.code; }).join(' หรือ '), true); return pick.focus(); }
+      loc = same[0];
+    }
     if (loc) {
       if (!locAllowed(loc, form.provider.value)) { toast(otherOwnerText(loc, form.provider.value), true); return pick.focus(); }
       v = loc.area;

@@ -244,7 +244,7 @@ function getAppData(token) {
 
 // ส่วนของ getAppData ที่เหมือนกันทุกคน (ฐานข้อมูลป้าย ตาราง EXAT / BEM อัตราค่ารถ) — อ่าน 4 แท็บทุกครั้งช้า
 // จึงเก็บไว้ใน CacheService 5 นาที และล้างทันทีเมื่อระบบเขียนตาราง / เพิ่มสถานที่ (แก้ในชีทเองเห็นผลภายใน 5 นาที)
-const APPDATA_CACHE_KEY = 'appdata_v2'; // v2: เพิ่ม exatPlaces / bemPlaces
+const APPDATA_CACHE_KEY = 'appdata_v3'; // v2: เพิ่ม exatPlaces / bemPlaces · v3: รหัส ML-n / ด่าน-n
 const APPDATA_CACHE_SECONDS = 300;
 
 function sharedAppData_() {
@@ -4911,8 +4911,10 @@ function locByPlace_(locs, p) {
   const np = norm_(p);
   if (!np) return null;
   const bare = a => norm_(String(a || '').replace(/^\s*\d+(\.\d+)*\s+/, ''));
+  // เลขล้วนจากชีต (เช่น "25") ใช้ได้เมื่อมีป้ายเดียวที่ใช้เลขนี้ — "1"–"8" มีทั้ง Mainline และด่าน จึงไม่เดา
+  const bySheet = locs.filter(l => l.sheetCode && l.sheetCode !== l.code && norm_(l.sheetCode) === np);
   return locs.find(l => norm_(l.area) === np || (l.code && norm_(l.code) === np)) ||
-    locs.find(l => /^\s*\d/.test(l.area || '') && bare(l.area) === np) || null;
+    locs.find(l => /^\s*\d/.test(l.area || '') && bare(l.area) === np) || (bySheet.length === 1 ? bySheet[0] : null);
 }
 
 /* ---------- (1) รับงานจากข้อความ ---------- */
@@ -5412,7 +5414,8 @@ function addLocation(token, form) {
     const t = findTable_('locations');
     const sh = t.sheet;
     const existing = readLocations_();
-    if (existing.some(l => l.code === String(form.code).trim())) throw new Error('มีรหัสป้ายนี้แล้ว');
+    const key = locKey_({ code: form.code, area: form.area, mediaSite: form.mediaSite });
+    if (existing.some(l => l.code === key)) throw new Error('มีรหัสป้ายนี้แล้ว (' + key + ')');
 
     const last = lastLocationRow_(t);
     let target = last + 1;
@@ -6058,6 +6061,18 @@ function lastLocationRow_(t) {
   return t.headerRow;
 }
 
+/**
+ * รหัสป้ายที่ไม่ซ้ำกัน — ในชีต Mainline (1–8) และด่าน (1–26) ใช้เลขชุดเดียวกัน ทำให้พิมพ์ "3" แล้วได้ Mainline ท่าเรือเสมอ
+ * แอปจึงใช้ ML-3 / ด่าน-3 แทน (ชีตไม่เปลี่ยน · ค่าเดิมเก็บใน sheetCode) · Flyover (1.1, 6.2 …) ใช้เลขเดิม
+ */
+function locKey_(loc) {
+  const c = String((loc && loc.code) || '').trim();
+  if (!/^\d+$/.test(c)) return c;
+  if (/^\s*Mainline/i.test(loc.area || '')) return 'ML-' + c;
+  if (/Gateway/i.test(loc.mediaSite || '') || /^\s*ด่าน/.test(loc.area || '')) return 'ด่าน-' + c;
+  return c;
+}
+
 function readLocations_() {
   const t = findTable_('locations');
   const lastRow = t.sheet.getLastRow();
@@ -6072,6 +6087,8 @@ function readLocations_() {
     LOCATION_FIELDS.forEach(([field]) => { loc[field] = ci[field] >= 0 ? String(r[ci[field]]).trim() : ''; });
     // Pack มักเป็น merged cell — ใช้ค่าล่าสุดที่เจอ
     if (loc.pack) pack = loc.pack; else loc.pack = pack;
+    loc.sheetCode = loc.code;
+    loc.code = locKey_(loc);
     list.push(loc);
   });
   return list;
