@@ -487,6 +487,8 @@ input.upper::placeholder { text-transform: none; }
 .field textarea, .fsec > textarea { min-height: 80px; padding: 10px 12px; border: 1.5px solid var(--field); border-radius: 10px; background: #fff; font: inherit; font-weight: 400; font-size: 16px; resize: vertical; width: 100%; }
 .field textarea:focus, .fsec > textarea:focus { border-color: var(--green); }
 .place-add { display: flex; gap: 8px; flex-wrap: wrap; }
+.place-db { display: block; width: 100%; height: 44px; margin: 0 0 8px; border: 1.5px solid var(--green); border-radius: 10px; background: #fff; padding: 0 8px; font-size: 15px; }
+.place-list .pl-code { display: inline-block; margin-right: 6px; padding: 1px 7px; border-radius: 6px; background: var(--line-soft); font-weight: 700; font-size: 13px; }
 .place-add select { height: 44px; border: 1.5px solid var(--field); border-radius: 10px; background: #fff; padding: 0 8px; font-size: 14px; max-width: 200px; }
 .place-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .place-list li { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto auto; gap: 8px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
@@ -1349,7 +1351,8 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 
       <section class="fsec">
         <h3><span class="fnum">2</span>จุดที่ไป <span class="req">*</span></h3>
-        <p class="fhint">ค้นหาจากฐานข้อมูลป้ายหรือพิมพ์ชื่อจุดเอง → เลือก “แทรกเป็นลำดับที่” → กด “+ เพิ่ม” · ปุ่ม ↑ ↓ เลื่อนลำดับ · Media Type ของแต่ละจุดตั้งให้ตามฐานข้อมูลป้าย (เปลี่ยนได้)</p>
+        <p class="fhint">เลือกป้ายจากรายการ (เพิ่มทันที) หรือค้นหาด้วยเลขป้าย เช่น 1.1, ML-3, ด่าน-3 / พิมพ์ชื่อจุดเอง แล้วกด “+ เพิ่ม” · เลือก “แทรกเป็นลำดับที่” ก่อนเพิ่มได้ · ปุ่ม ↑ ↓ เลื่อนลำดับ · Media Type ของแต่ละจุดตั้งให้ตามฐานข้อมูลป้าย (เปลี่ยนได้)</p>
+        <select id="bk-place-db" class="place-db" aria-label="เลือกป้ายจากฐานข้อมูล (เพิ่มทันที)"><option value="">— เลือกป้ายจากฐานข้อมูล —</option></select>
         <div class="place-add">
           <input id="bk-place-pick" list="dl-bk-places" placeholder="ค้นหาป้าย เช่น 6.2, ML-3, ด่าน-3 หรือพิมพ์เอง" aria-label="เลือกจุดที่ไปจากฐานข้อมูลป้าย">
           <select id="bk-place-pos" aria-label="ตำแหน่งที่เพิ่ม"></select>
@@ -2234,7 +2237,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     return fetch('/api/version?t=' + Date.now(), { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (v) {
-        if (v && v.id && v.id !== APP_BUILD.id) { updateState.live = v; showUpdateBar(); }
+        if (v && v.id && v.id !== APP_BUILD.id) { updateState.live = v; showUpdateBar(); autoUpdate(); }
         return v;
       })
       .catch(function () { return null; });
@@ -2255,14 +2258,39 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     try { reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration(); if (reg) await reg.update(); } catch (e) { /* ไม่เป็นไร */ }
     location.reload();
   }
-  $('#update-now').addEventListener('click', applyUpdate);
+  // อัปเดตอัตโนมัติ (คอมพิวเตอร์ + มือถือ): เจอเวอร์ชันใหม่ → นับถอยหลัง 5 วินาทีแล้วโหลดเวอร์ชันใหม่เอง
+  // ระหว่างกรอกฟอร์ม / เปิดหน้าต่างอยู่ จะรอจนปิดก่อน (ข้อมูลที่กรอกไม่หาย) · กด "ภายหลัง" = เลื่อนไป 30 นาที
+  var autoTimer = null;
+  function updateBusy() {
+    if ($$('.modal:not([hidden]), .modal-ask:not([hidden])').length) return true;
+    var a = document.activeElement;
+    return !!(a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.id !== 'update-now');
+  }
+  function autoUpdate() {
+    var v = updateState.live;
+    if (!v || autoTimer || Date.now() < updateState.laterUntil || document.visibilityState !== 'visible' || updateBusy()) return;
+    var left = 5;
+    var tick = function () {
+      if (Date.now() < updateState.laterUntil || updateBusy()) { autoTimer = null; showUpdateBar(); return; } // ผู้ใช้เริ่มทำงาน / กดภายหลัง → ยกเลิก รอรอบหน้า
+      if (left <= 0) { autoTimer = null; applyUpdate(); return; }
+      $('#update-now').textContent = 'อัปเดตใน ' + left + ' วิ';
+      left--;
+      autoTimer = setTimeout(tick, 1000);
+    };
+    showUpdateBar();
+    tick();
+  }
+  setInterval(function () { if (updateState.live) autoUpdate(); }, 5000); // ปิดฟอร์มแล้ว → อัปเดตต่อเอง
+  $('#update-now').addEventListener('click', function () { clearTimeout(autoTimer); autoTimer = null; applyUpdate(); });
   $('#update-later').addEventListener('click', function () {
-    updateState.laterUntil = Date.now() + 30 * 60 * 1000; // เตือนอีกครั้งใน 30 นาที
+    clearTimeout(autoTimer); autoTimer = null;
+    $('#update-now').textContent = 'อัปเดตตอนนี้';
+    updateState.laterUntil = Date.now() + 30 * 60 * 1000; // เตือน / อัปเดตอีกครั้งใน 30 นาที
     $('#update-bar').hidden = true;
   });
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') checkUpdate(false); });
   addEventListener('online', function () { checkUpdate(true); });
-  setInterval(function () { if (document.visibilityState === 'visible') checkUpdate(true); }, 10 * 60 * 1000);
+  setInterval(function () { if (document.visibilityState === 'visible') checkUpdate(true); }, 5 * 60 * 1000);
   setTimeout(function () { checkUpdate(true); }, 8000);
   // เพิ่งอัปเดต (กดปุ่ม หรือแตะแจ้งเตือน) → บอกว่าได้เวอร์ชันล่าสุดแล้ว
   (function () {
@@ -2288,6 +2316,32 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
       var l = S.data.locations.find(function (x) { return x.area === p; });
       return '<option value="' + esc(p) + '"' + (l && l.code ? ' label="' + esc(l.code) + '"' : '') + '></option>';
     }).join('');
+  }
+  /** เลขป้าย + ชื่อ เช่น "ML-3 Mainline ท่าเรือ …" — ชื่อที่ขึ้นต้นด้วยเลขป้ายอยู่แล้ว (1.1 …) ไม่ใส่ซ้ำ */
+  function placeLabel(p) {
+    var l = S.data.locations.find(function (x) { return x.area === p; });
+    return l && l.code && String(p).indexOf(l.code) !== 0 ? l.code + ' ' + p : String(p);
+  }
+  /** รายการเลือกป้ายจากฐานข้อมูล: ทุกป้าย เรียงตามเลข แยก Flyover / Mainline / ด่าน · ป้ายที่รถนี้ใช้ไม่ได้ขึ้นไว้แต่เลือกไม่ได้ */
+  function fillPlaceDb(provider) {
+    var sel = $('#bk-place-db');
+    if (!sel) return;
+    var groups = [['Flyover 2.0', []], ['Mainline', []], ['ด่าน (Gateway Billboard)', []]];
+    S.data.locations.forEach(function (l) {
+      var t = locType(l), c = String(l.code || '');
+      groups[/^ML-/.test(c) || t === 'Mainline' ? 1 : /^ด่าน-/.test(c) || t === 'Gateway Billboard' ? 2 : 0][1].push(l);
+    });
+    var nums = function (c) { return (String(c || '').match(/\d+/g) || ['9999']).map(Number); };
+    var cmp = function (a, b) { var x = nums(a.code), y = nums(b.code); for (var i = 0; i < Math.max(x.length, y.length); i++) { var d = (x[i] || 0) - (y[i] || 0); if (d) return d; } return 0; };
+    var total = 0, ok = 0;
+    sel.innerHTML = '<option value="">— เลือกป้ายจากฐานข้อมูล (รถ ' + esc(provider || '') + ') —</option>' + groups.filter(function (g) { return g[1].length; }).map(function (g) {
+      return '<optgroup label="' + esc(g[0]) + ' (' + g[1].length + ')">' + g[1].sort(cmp).map(function (l) {
+        var can = !provider || locAllowed(l, provider);
+        total++; if (can) ok++;
+        return '<option value="' + esc(l.code || l.area) + '"' + (can ? '' : ' disabled') + '>' + esc(placeLabel(l.area)) + (can ? '' : ' (รถ ' + esc(provider) + ' ใช้ไม่ได้)') + '</option>';
+      }).join('') + '</optgroup>';
+    }).join('');
+    sel.options[0].textContent = '— เลือกป้ายจากฐานข้อมูล: รถ ' + (provider || '') + ' เลือกได้ ' + ok + ' จาก ' + total + ' ป้าย —';
   }
   function fillSelect(sel, values) {
     sel.innerHTML = (values || []).map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('');
@@ -4273,7 +4327,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     var val = form[name].value;
     $$('[data-seg="' + name + '"] [data-val]', form).forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.val === val)); });
     if (name === 'provider' && form.expressway) form.expressway.innerHTML = wayOptions(form.expressway.value, val); // BEM = ศรีรัช เท่านั้น
-    if (name === 'provider' && form.id === 'bk-form') fillPlaceList('#dl-bk-places', bookingPlaces(val));
+    if (name === 'provider' && form.id === 'bk-form') { fillPlaceList('#dl-bk-places', bookingPlaces(val)); fillPlaceDb(val); }
   }
   $$('#bk-form [data-seg] [data-val]').forEach(function (b) {
     b.addEventListener('click', function () {
@@ -4497,7 +4551,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     $('#bk-place-list').innerHTML = n ? list.map(function (x, i) {
       var k = norm(x.place), isNew = S.bkAdd && !x.locked && fresh[k] > 0 && fresh[k]--;
       return '<li class="' + (x.locked ? 'locked' : isNew ? 'new' : '') + '"><span class="pl-no">' + (i + 1) + '</span>' +
-        '<span class="pl-name">' + esc(x.place) +
+        '<span class="pl-name">' + (function (lb) { return lb === x.place ? esc(x.place) : '<b class="pl-code">' + esc(lb.slice(0, lb.length - x.place.length - 1)) + '</b>' + esc(x.place); })(placeLabel(x.place)) +
           (x.locked ? '<small class="pl-saved">🔒 บันทึกแล้ว</small>' : isNew ? '<small>จุดใหม่</small>' : '') + '</span>' +
         '<select data-pl-type="' + i + '" aria-label="Media Type ของจุดที่ ' + (i + 1) + '"' + (x.locked ? ' disabled' : '') + '>' +
           MEDIA_TYPES.map(function (t) { return '<option' + (t === x.type ? ' selected' : '') + '>' + t + '</option>'; }).join('') + '</select>' +
@@ -4508,7 +4562,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
           '<button type="button" class="pl-btn pl-rm" data-pl-rm="' + i + '" aria-label="เอาจุดที่ ' + (i + 1) + ' ออก"' +
             (x.locked ? ' title="บันทึกลงตารางแล้ว — เอาออกได้ อนุมัติแล้วระบบนำแถวออกจากตาราง"' : '') + '>×</button>' +
         '</span></li>';
-    }).join('') : '<li class="place-empty">ยังไม่มีจุดที่ไป — ค้นหาหรือพิมพ์เอง แล้วกด “+ เพิ่ม”</li>';
+    }).join('') : '<li class="place-empty">ยังไม่มีจุดที่ไป — เลือกป้ายจากรายการด้านบน หรือค้นหา / พิมพ์เอง แล้วกด “+ เพิ่ม”</li>';
     // จุดที่บันทึกลงตารางแล้วแต่ถูกแก้ / เอาออก — แจ้งให้เห็นก่อนส่ง
     var gone = S.bk ? minusPlaces(lines(S.bk.loggedPlaces), list.map(function (x) { return x.place; })) : [];
     var rm = $('#bk-place-removed');
@@ -4612,6 +4666,14 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
     pick.focus();
   });
   $('#bk-place-pick').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); $('#bk-place-add').click(); } });
+  // เลือกป้ายจากรายการ = เพิ่มทันที (ใช้กฎเดียวกับปุ่ม + เพิ่ม)
+  $('#bk-place-db').addEventListener('change', function () {
+    var v = this.value;
+    this.value = '';
+    if (!v) return;
+    $('#bk-place-pick').value = v;
+    $('#bk-place-add').click();
+  });
 
   $('#bk-form').addEventListener('submit', async function (e) {
     e.preventDefault();
