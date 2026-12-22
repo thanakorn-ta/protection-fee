@@ -46,8 +46,12 @@ function locOwner_(loc) {
   return /^BEM/i.test(loc.operator || '') || /BECL|BEM/i.test(loc.mediaSite || '') ? 'BEM' : 'EXAT';
 }
 
-/** รถที่ใช้กับจุดนี้ได้ — ตามสายทางในฐานข้อมูลป้าย · ช่องสายทางว่าง/ไม่รู้จัก ใช้เจ้าของป้ายแทน */
+/**
+ * รถที่ใช้กับจุดนี้ได้ — ตามสายทางในฐานข้อมูลป้าย · ช่องสายทางว่าง/ไม่รู้จัก ใช้เจ้าของป้ายแทน
+ * ยกเว้น: ช่องเขตพื้นที่ระบุทั้ง BEM และ EXAT (เช่น "BEM(EXAT)" ป้าย 3.3 / 6.2) = ใช้ได้ทั้งสองรถ ไม่ว่าสายทางใด
+ */
 function placeProviders_(loc) {
+  if (/BEM/i.test((loc && loc.operator) || '') && /EXAT/i.test(loc.operator)) return ['EXAT', 'BEM'];
   const w = validExpressway_(loc && loc.expressway);
   return w ? WAY_PROVIDERS[w] : [locOwner_(loc)];
 }

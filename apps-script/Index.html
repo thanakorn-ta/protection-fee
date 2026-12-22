@@ -4560,6 +4560,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
   var WAY_PROVIDERS = { 'ศรีรัช': ['EXAT', 'BEM'], 'ฉลองรัช': ['EXAT'], 'เฉลิมมหานคร': ['EXAT'] };
   var WAY_RULE_TEXT = 'เฉลิมมหานคร / ฉลองรัช ใช้รถ EXAT · ศรีรัช ใช้ได้ทั้งรถ EXAT และ BEM';
   function locAllowed(l, provider) {
+    if (/BEM/i.test(l.operator || '') && /EXAT/i.test(l.operator || '')) return true; // เขตพื้นที่ "BEM(EXAT)" เช่น ป้าย 3.3 / 6.2 = ได้ทั้งสองรถ
     var w = validWay(l.expressway);
     return (w && WAY_PROVIDERS[w] ? WAY_PROVIDERS[w] : [locOwner(l)]).indexOf(provider) >= 0;
   }
